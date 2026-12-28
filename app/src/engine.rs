@@ -6,7 +6,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use objc2_core_audio::*;
-use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType};
 
 use crate::hal::{self, DeviceId, IoProc, Result, check};
 
@@ -88,7 +88,8 @@ struct Aggregate(DeviceId);
 impl Aggregate {
     fn new(output_uid: &str) -> Result<Self> {
         let number = |value: u32| CFNumber::new_i32(value as i32);
-        let yes = CFBoolean::new(true);
+        // Core Audio ignora en silencio los CFBoolean: aquí todo va como número
+        let yes = number(1);
         let output_uid = CFString::from_str(output_uid);
         // Manda el reloj real: así el DAC recibe muestras a su propio ritmo
         let output = dictionary(&[
@@ -101,7 +102,7 @@ impl Aggregate {
                 &CFString::from_static_str(VIRTUAL_UID),
             ),
             (kAudioSubDeviceOutputChannelsKey, &number(0)),
-            (kAudioSubDeviceDriftCompensationKey, yes),
+            (kAudioSubDeviceDriftCompensationKey, &yes),
             (
                 kAudioSubDeviceDriftCompensationQualityKey,
                 &number(kAudioAggregateDriftCompensationMaxQuality),
@@ -118,7 +119,7 @@ impl Aggregate {
             ),
             (kAudioAggregateDeviceSubDeviceListKey, &devices),
             (kAudioAggregateDeviceMainSubDeviceKey, &output_uid),
-            (kAudioAggregateDeviceIsPrivateKey, yes),
+            (kAudioAggregateDeviceIsPrivateKey, &yes),
         ]);
         let mut id = 0;
         check(unsafe {
