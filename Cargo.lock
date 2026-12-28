@@ -30,6 +30,11 @@ dependencies = [
 [[package]]
 name = "eq-app"
 version = "0.1.0"
+dependencies = [
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+]
 
 [[package]]
 name = "eq-app-driver"
