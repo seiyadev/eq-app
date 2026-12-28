@@ -2,13 +2,15 @@ mod app;
 mod engine;
 mod eq;
 mod hal;
+mod i18n;
 mod presets;
 mod router;
+mod system;
 mod ui;
 
 fn main() {
     #[cfg(debug_assertions)]
-    if let [_, flag, folder] = std::env::args().collect::<Vec<_>>().as_slice()
+    if let [_, flag, folder, ..] = std::env::args().collect::<Vec<_>>().as_slice()
         && flag == "--snapshots"
     {
         return app::save_snapshots(folder.as_ref());

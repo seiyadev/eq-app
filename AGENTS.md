@@ -5,7 +5,7 @@ Guía para cualquier agente o persona que trabaje en `eq-app`, un ecualizador pa
 ## Reglas del proyecto
 
 - **Ambigüedades:** pregunta antes de implementar. No elijas una interpretación en silencio.
-- **Idioma:** código, nombres y mensajes de commit en inglés. Comentarios breves y concisos en español. Textos de la interfaz en español.
+- **Idioma:** código, nombres y mensajes de commit en inglés. Comentarios breves y concisos en español. Los textos de la interfaz viven en `app/src/i18n.rs`, en español e inglés; ninguno va suelto en el código.
 - **Comentarios:** explican el porqué, no lo que el código ya dice.
 - **Commits:** no agregues a Claude ni a ningún otro agente como coautor, ni líneas de "Generated with". Un commit por cambio lógico.
 - **Repo local:** no agregues remotos ni hagas push sin que se pida.
@@ -38,6 +38,7 @@ Adaptados de [andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpa
 
 - `driver/`: AudioServerPlugIn. Publica la salida virtual "eq-app". Solo transporta audio y aplica volumen y silencio.
 - `app/`: captura la salida virtual, aplica el EQ y reproduce en el dispositivo real. Contiene UI y presets.
+- `app/bundle/*.lproj`: textos que macOS muestra en nombre de la app (permiso de audio).
 - `scripts/`: compilar, instalar y desinstalar.
 
 ## Reglas de audio en tiempo real
@@ -54,6 +55,7 @@ El driver no puede llamar a la API cliente de Core Audio (`AudioObjectGetPropert
 ```sh
 cargo test                        # tests
 cargo clippy --all-targets        # lints
+scripts/build-dmg.sh              # arma target/bundle/eq-app.dmg con app y driver
 scripts/build-driver.sh           # arma target/bundle/eq-app.driver
 scripts/check-driver.sh           # lo prueba sin instalarlo
 scripts/install-driver.sh         # instala el driver (pide contraseña)

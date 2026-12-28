@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::eq::{Band, BandKind, MAX_BANDS, Settings};
+use crate::i18n::text;
 
 const FLAT: &str = "Flat";
 
@@ -48,15 +49,17 @@ pub enum Error {
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Error::Io(error) => write!(f, "No se pudo leer o guardar: {error}"),
-            Error::Json(error) => write!(f, "El archivo de presets está dañado: {error}"),
-            Error::EmptyName => write!(f, "El nombre no puede quedar vacío"),
-            Error::NameTaken(name) => write!(f, "Ya existe un preset llamado «{name}»"),
-            Error::FlatIsFixed => write!(f, "«{FLAT}» no se puede modificar; duplícalo primero"),
-            Error::Import { line, reason } => write!(f, "Línea {line}: {reason}"),
-            Error::NothingToImport => write!(f, "El archivo no contiene filtros"),
-        }
+        let text = text();
+        let message = match self {
+            Error::Io(error) => (text.file_error)(&error.to_string()),
+            Error::Json(error) => (text.damaged_presets)(&error.to_string()),
+            Error::EmptyName => text.empty_name.into(),
+            Error::NameTaken(name) => (text.name_taken)(name),
+            Error::FlatIsFixed => text.flat_is_fixed.into(),
+            Error::Import { line, reason } => (text.import_error)(*line, reason),
+            Error::NothingToImport => text.nothing_to_import.into(),
+        };
+        f.write_str(&message)
     }
 }
 
@@ -133,7 +136,7 @@ impl Library {
     pub fn save_selected(&mut self, preamp_db: f64, bands: Vec<Band>) -> Result<()> {
         if self.data.selected == FLAT {
             return self.add(Preset {
-                name: "Personalizado".into(),
+                name: text().custom_preset.into(),
                 preamp_db,
                 bands,
             });
@@ -243,10 +246,10 @@ impl Library {
 
 /// Lee `Preamp: -6 dB` y `Filter 1: ON PK Fc 105 Hz Gain 6.5 dB Q 0.70`.
 /// Rechaza lo que no entiende: ignorarlo cambiaría el sonido sin avisar.
-fn parse_apo(text: &str) -> Result<(f64, Vec<Band>)> {
+fn parse_apo(source: &str) -> Result<(f64, Vec<Band>)> {
     let mut preamp = 0.0;
     let mut bands = Vec::new();
-    for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+    for (index, line) in source.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -257,7 +260,7 @@ fn parse_apo(text: &str) -> Result<(f64, Vec<Band>)> {
         };
         let (command, value) = line
             .split_once(':')
-            .ok_or_else(|| fail(format!("no se reconoce «{line}»")))?;
+            .ok_or_else(|| fail((text().unknown_line)(line)))?;
         let command = command.trim().to_lowercase();
         if command == "preamp" {
             preamp += number_after(&format!("preamp {value}"), "preamp").map_err(fail)?;
@@ -266,10 +269,10 @@ fn parse_apo(text: &str) -> Result<(f64, Vec<Band>)> {
                 bands.push(band);
             }
             if bands.len() > MAX_BANDS {
-                return Err(fail(format!("hay más de {MAX_BANDS} filtros")));
+                return Err(fail((text().too_many_filters)(MAX_BANDS)));
             }
         } else {
-            return Err(fail(format!("«{command}» no es compatible")));
+            return Err(fail((text().unsupported_command)(&command)));
         }
     }
     if bands.is_empty() {
@@ -283,17 +286,14 @@ fn parse_filter(value: &str) -> std::result::Result<Option<Band>, String> {
     match words.next().map(str::to_lowercase).as_deref() {
         Some("on") => {}
         Some("off") => return Ok(None),
-        _ => return Err("falta ON u OFF".into()),
+        _ => return Err(text().missing_on_off.into()),
     }
     let kind = match words.next().map(str::to_uppercase).as_deref() {
         Some("PK" | "PEQ") => BandKind::Peak,
         Some("LSC" | "LS") => BandKind::LowShelf,
         Some("HSC" | "HS") => BandKind::HighShelf,
         other => {
-            return Err(format!(
-                "filtro «{}» no compatible",
-                other.unwrap_or_default()
-            ));
+            return Err((text().unsupported_filter)(other.unwrap_or_default()));
         }
     };
     let band = Band {
@@ -303,18 +303,19 @@ fn parse_filter(value: &str) -> std::result::Result<Option<Band>, String> {
         q: number_after(value, "q")?,
     };
     if band.frequency <= 0.0 || band.q <= 0.0 {
-        return Err("la frecuencia y Q deben ser mayores que cero".into());
+        return Err(text().not_positive.into());
     }
     Ok(Some(band))
 }
 
-fn number_after(text: &str, label: &str) -> std::result::Result<f64, String> {
-    text.split_whitespace()
+fn number_after(source: &str, label: &str) -> std::result::Result<f64, String> {
+    source
+        .split_whitespace()
         .skip_while(|word| !word.eq_ignore_ascii_case(label))
         .nth(1)
         .and_then(|word| word.parse().ok())
         .filter(|number: &f64| number.is_finite())
-        .ok_or_else(|| format!("falta un valor válido para {label}"))
+        .ok_or_else(|| (text().missing_value)(label))
 }
 
 #[cfg(test)]
@@ -478,7 +479,7 @@ Filter 10: ON PK Fc 5433 Hz Gain -1.2 dB Q 5.70
         let folder = TestFolder::new("custom");
         let mut library = folder.load();
         library.save_selected(-3.0, vec![]).unwrap();
-        assert_eq!(names(&library), ["Flat", "Personalizado"]);
+        assert_eq!(names(&library), ["Flat", text().custom_preset]);
         assert_eq!(library.selected().preamp_db, -3.0);
         assert_eq!(library.presets()[0], Preset::flat());
     }

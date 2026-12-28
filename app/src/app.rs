@@ -13,14 +13,14 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_app_kit::*;
 use objc2_foundation::{
     NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
-    ns_string,
 };
 
-use crate::engine::VIRTUAL_UID;
 use crate::eq::{Band, BandKind, MAX_BANDS};
 use crate::hal::{self, Output};
+use crate::i18n::{ns, text};
 use crate::presets::{self, Library, Preset};
 use crate::router::Router;
+use crate::system;
 use crate::ui::curve::CurveEvent;
 use crate::ui::panel::{KINDS, Panel, Snapshot, format_frequency, format_gain, format_q, symbol};
 
@@ -35,6 +35,7 @@ struct State {
     outputs: Vec<Output>,
     selected_band: Option<usize>,
     message: Option<String>,
+    opens_at_login: bool,
 }
 
 struct Interface {
@@ -61,11 +62,23 @@ define_class!(
     unsafe impl NSApplicationDelegate for Controller {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
-            if let Err(error) = self.launch() {
-                let alert = self.alert("No se pudo abrir eq-app", &error.to_string());
-                alert.runModal();
-                NSApplication::sharedApplication(self.mtm()).terminate(None);
+            if let Err(error) = self.prepare_driver() {
+                return self.fail(&error);
             }
+            let controller = std::sync::Arc::new(MainThreadBound(self.retain()));
+            system::request_audio_access(move |granted| {
+                let controller = controller.clone();
+                DispatchQueue::main().exec_async(move || {
+                    let controller = &controller.0;
+                    if !granted {
+                        controller.fail(
+                            text().audio_access_denied,
+                        );
+                    } else if let Err(error) = controller.launch() {
+                        controller.fail(&error.to_string());
+                    }
+                });
+            });
         }
 
         #[unsafe(method(applicationWillTerminate:))]
@@ -133,9 +146,9 @@ define_class!(
         fn rename_preset(&self, _sender: Option<&AnyObject>) {
             self.end_editing();
             let Some(name) = self.preset_name() else { return };
-            let alert = self.alert("Renombrar preset", "");
-            alert.addButtonWithTitle(ns_string!("Renombrar"));
-            alert.addButtonWithTitle(ns_string!("Cancelar"));
+            let alert = self.alert(text().rename_title, "");
+            alert.addButtonWithTitle(&ns(text().rename));
+            alert.addButtonWithTitle(&ns(text().cancel));
             let field = NSTextField::initWithFrame(
                 NSTextField::alloc(self.mtm()),
                 NSRect::new(NSPoint::ZERO, NSSize::new(240.0, 24.0)),
@@ -153,9 +166,7 @@ define_class!(
         fn import_preset(&self, _sender: Option<&AnyObject>) {
             self.end_editing();
             let dialog = NSOpenPanel::openPanel(self.mtm());
-            dialog.setMessage(Some(ns_string!(
-                "Elige un archivo .txt de AutoEQ o Equalizer APO"
-            )));
+            dialog.setMessage(Some(&ns(text().import_help)));
             if dialog.runModal() != NSModalResponseOK {
                 return;
             }
@@ -168,11 +179,43 @@ define_class!(
         fn delete_preset(&self, _sender: Option<&AnyObject>) {
             self.end_editing();
             let Some(name) = self.preset_name() else { return };
-            let alert = self.alert(&format!("¿Borrar «{name}»?"), "No se puede deshacer.");
-            alert.addButtonWithTitle(ns_string!("Borrar"));
-            alert.addButtonWithTitle(ns_string!("Cancelar"));
+            let alert = self.alert(&(text().delete_title)(&name), text().delete_detail);
+            alert.addButtonWithTitle(&ns(text().delete));
+            alert.addButtonWithTitle(&ns(text().cancel));
             if alert.runModal() == NSAlertFirstButtonReturn {
                 self.edit_library(Library::delete_selected);
+            }
+        }
+
+        #[unsafe(method(toggleOpenAtLogin:))]
+        fn toggle_open_at_login(&self, _sender: Option<&AnyObject>) {
+            self.update(|state| {
+                system::set_opens_at_login(!state.opens_at_login)?;
+                state.opens_at_login = system::opens_at_login();
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(uninstallDriver:))]
+        fn uninstall_driver(&self, _sender: Option<&AnyObject>) {
+            let alert = self.alert(
+                text().uninstall_title,
+                text().uninstall_detail,
+            );
+            alert.addButtonWithTitle(&ns(text().uninstall));
+            alert.addButtonWithTitle(&ns(text().cancel));
+            if alert.runModal() != NSAlertFirstButtonReturn {
+                return;
+            }
+            match system::uninstall_driver() {
+                Ok(()) => {
+                    // Sin driver, abrirla al iniciar sesión solo mostraría un aviso
+                    if system::opens_at_login() {
+                        let _ = system::set_opens_at_login(false);
+                    }
+                    NSApplication::sharedApplication(self.mtm()).terminate(None);
+                }
+                Err(error) => self.update(|_| Err(error)),
             }
         }
 
@@ -243,7 +286,7 @@ define_class!(
 impl State {
     fn add_band(&mut self, frequency: f64, gain_db: f64) -> Result<(), String> {
         if self.draft.bands.len() == MAX_BANDS {
-            return Err(format!("El máximo es de {MAX_BANDS} bandas"));
+            return Err((text().too_many_bands)(MAX_BANDS));
         }
         self.draft.bands.push(Band {
             kind: BandKind::Peak,
@@ -298,6 +341,7 @@ impl State {
                 .unwrap_or(DEFAULT_RATE),
             selected_band: self.selected_band,
             message: self.message.clone(),
+            opens_at_login: self.opens_at_login,
         }
     }
 }
@@ -308,10 +352,29 @@ impl Controller {
         unsafe { msg_send![super(this), init] }
     }
 
+    /// Instala el driver si falta o cambió con una actualización.
+    fn prepare_driver(&self) -> Result<(), String> {
+        let Some(driver) = system::pending_driver() else {
+            return Ok(());
+        };
+        let alert = self.alert(text().install_title, text().install_detail);
+        alert.addButtonWithTitle(&ns(text().install));
+        alert.addButtonWithTitle(&ns(text().quit));
+        if alert.runModal() != NSAlertFirstButtonReturn {
+            return Err(text().driver_required.into());
+        }
+        system::install_driver(&driver)
+    }
+
+    fn fail(&self, reason: &str) {
+        self.alert(text().cannot_open, reason).runModal();
+        NSApplication::sharedApplication(self.mtm()).terminate(None);
+    }
+
     fn launch(&self) -> Result<(), Box<dyn std::error::Error>> {
         let library = Library::load(presets::default_path())?;
-        let virtual_device =
-            hal::device_with_uid(VIRTUAL_UID)?.ok_or("El driver de eq-app no está instalado.")?;
+        let virtual_device = system::wait_for_virtual_device(Duration::from_secs(10))
+            .ok_or(text().driver_missing)?;
         self.watch_changes();
         let draft = library.selected().clone();
         let router = Router::new(virtual_device, draft.settings(false))?;
@@ -324,6 +387,7 @@ impl Controller {
             outputs,
             selected_band: None,
             message: None,
+            opens_at_login: system::opens_at_login(),
         });
         self.build_interface();
         self.refresh();
@@ -401,7 +465,7 @@ impl Controller {
             let result = state.router.sync();
             ready = result.is_ok();
             state.outputs = state.router.outputs().map_err(|error| error.to_string())?;
-            result.map_err(|error| format!("No se pudo usar la salida: {error}"))
+            result.map_err(|error| (text().output_failed)(&error.to_string()))
         });
         ready
     }
@@ -550,10 +614,10 @@ pub fn run() {
 fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     let edit = NSMenu::new(mtm);
     for (title, action, key) in [
-        ("Cortar", sel!(cut:), "x"),
-        ("Copiar", sel!(copy:), "c"),
-        ("Pegar", sel!(paste:), "v"),
-        ("Seleccionar todo", sel!(selectAll:), "a"),
+        (text().cut, sel!(cut:), "x"),
+        (text().copy, sel!(copy:), "c"),
+        (text().paste, sel!(paste:), "v"),
+        (text().select_all, sel!(selectAll:), "a"),
     ] {
         unsafe {
             edit.addItemWithTitle_action_keyEquivalent(
@@ -603,13 +667,14 @@ pub fn save_snapshots(folder: &std::path::Path) {
         rate: DEFAULT_RATE,
         selected_band: Some(2),
         message: None,
+        opens_at_login: false,
     };
     let empty = Snapshot {
         presets: vec!["Flat".into()],
         selected_preset: 0,
         settings: Default::default(),
         selected_band: None,
-        message: Some("Línea 2: filtro «LP» no compatible".into()),
+        message: Some((text().import_error)(2, &(text().unsupported_filter)("LP"))),
         ..Snapshot {
             outputs: snapshot.outputs.clone(),
             rate: DEFAULT_RATE,
