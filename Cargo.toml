@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["app", "driver"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+objc2-core-audio = "0.3.2"
+objc2-core-audio-types = "0.3.2"
+objc2-core-foundation = "0.3.2"
+
+# Un pánico no debe cruzar la frontera con C
+[profile.release]
+panic = "abort"
