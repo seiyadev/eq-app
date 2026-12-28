@@ -7,3 +7,4 @@ edition.workspace = true
 objc2-core-audio.workspace = true
 objc2-core-audio-types.workspace = true
 objc2-core-foundation.workspace = true
+rtrb = "0.4.1"
