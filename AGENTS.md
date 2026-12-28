@@ -55,6 +55,7 @@ El driver no puede llamar a la API cliente de Core Audio (`AudioObjectGetPropert
 cargo test                        # tests
 cargo clippy --all-targets        # lints
 scripts/build-driver.sh           # arma target/bundle/eq-app.driver
+scripts/check-driver.sh           # lo prueba sin instalarlo
 scripts/install-driver.sh         # instala el driver (pide contraseña)
 scripts/uninstall-driver.sh       # lo quita (pide contraseña)
 ```
