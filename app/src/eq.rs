@@ -3,20 +3,21 @@
 use std::f64::consts::PI;
 
 use rtrb::{Consumer, Producer, RingBuffer};
+use serde::{Deserialize, Serialize};
 
 pub const MAX_BANDS: usize = 32;
 const CHANNELS: usize = 2;
 const FADE_SECONDS: f64 = 0.03;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "los usarán los presets"))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BandKind {
     Peak,
     LowShelf,
     HighShelf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Band {
     pub kind: BandKind,
     pub frequency: f64,
