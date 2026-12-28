@@ -11,6 +11,7 @@ use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFString
 use crate::hal::{self, DeviceId, IoProc, Result, check};
 
 pub const VIRTUAL_UID: &str = "dev.seiyadev.eq-app.device";
+pub const BRIDGE_UID: &str = "dev.seiyadev.eq-app.bridge";
 const CHANNELS: usize = 2;
 const MAX_FRAMES: usize = 16384;
 
@@ -25,9 +26,10 @@ impl Engine {
     pub fn start(
         virtual_device: DeviceId,
         output: DeviceId,
+        rate: f64,
         mut process: impl FnMut(&mut [f32]) + Send + 'static,
     ) -> Result<Self> {
-        match_sample_rate(virtual_device, hal::sample_rate(output)?)?;
+        match_sample_rate(virtual_device, rate)?;
         let aggregate = Aggregate::new(&hal::uid(output)?)?;
         let mut block = vec![0.0; MAX_FRAMES * CHANNELS];
         let io = IoProc::start(aggregate.0, move |inputs, outputs| {
@@ -65,7 +67,7 @@ fn write_output(block: &[f32], output: &mut [f32], channels: usize) {
 }
 
 /// Con la misma frecuencia nominal, solo queda corregir la deriva entre relojes.
-fn match_sample_rate(device: DeviceId, rate: f64) -> Result<()> {
+pub fn match_sample_rate(device: DeviceId, rate: f64) -> Result<()> {
     if hal::sample_rate(device)? == rate {
         return Ok(());
     }
@@ -107,10 +109,7 @@ impl Aggregate {
         ]);
         let devices = CFArray::from_objects(&[&*output, &*virtual_device]);
         // Un UID por proceso evita chocar con otra instancia
-        let uid = CFString::from_str(&format!(
-            "dev.seiyadev.eq-app.bridge.{}",
-            std::process::id()
-        ));
+        let uid = CFString::from_str(&format!("{BRIDGE_UID}.{}", std::process::id()));
         let description = dictionary(&[
             (kAudioAggregateDeviceUIDKey, &uid),
             (
@@ -223,7 +222,7 @@ mod tests {
         let shared = counters.clone();
         let mut detector = ClickDetector::new(997.0, rate);
         let settle = rate as u64 * 2;
-        let engine = Engine::start(virtual_device, output, move |block| {
+        let engine = Engine::start(virtual_device, output, rate, move |block| {
             let [frames, clicks, audible] = &*shared;
             for frame in block.as_chunks::<CHANNELS>().0 {
                 let click = detector.is_click(frame[0] as f64);
