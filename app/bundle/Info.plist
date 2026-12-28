@@ -22,7 +22,7 @@
 	<string>26.0</string>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>eq-app lee el audio del Mac desde su salida virtual para ecualizarlo. No usa tu micrófono.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>eq-app lee el audio que suena en tu Mac para ecualizarlo. No lo graba ni usa el micrófono.</string>
 </dict>
 </plist>

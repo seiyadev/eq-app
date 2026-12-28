@@ -65,20 +65,9 @@ define_class!(
             if let Err(error) = self.prepare_driver() {
                 return self.fail(&error);
             }
-            let controller = std::sync::Arc::new(MainThreadBound(self.retain()));
-            system::request_audio_access(move |granted| {
-                let controller = controller.clone();
-                DispatchQueue::main().exec_async(move || {
-                    let controller = &controller.0;
-                    if !granted {
-                        controller.fail(
-                            text().audio_access_denied,
-                        );
-                    } else if let Err(error) = controller.launch() {
-                        controller.fail(&error.to_string());
-                    }
-                });
-            });
+            if let Err(error) = self.launch() {
+                self.fail(&error.to_string());
+            }
         }
 
         #[unsafe(method(applicationWillTerminate:))]
@@ -92,6 +81,10 @@ define_class!(
         #[unsafe(method(togglePanel:))]
         fn toggle_panel(&self, _sender: Option<&AnyObject>) {
             let Some(interface) = self.ivars().interface.get() else { return };
+            let event = NSApplication::sharedApplication(self.mtm()).currentEvent();
+            if event.is_some_and(|event| event.r#type() == NSEventType::RightMouseUp) {
+                return self.show_quit_menu(&interface.status_item);
+            }
             if interface.popover.isShown() {
                 interface.popover.close();
             } else if let Some(button) = interface.status_item.button(self.mtm()) {
@@ -377,7 +370,8 @@ impl Controller {
             .ok_or(text().driver_missing)?;
         self.watch_changes();
         let draft = library.selected().clone();
-        let router = Router::new(virtual_device, draft.settings(false))?;
+        let router = Router::new(virtual_device, draft.settings(false))?
+            .ok_or(text().audio_access_denied)?;
         let outputs = router.outputs()?;
         *self.ivars().state.borrow_mut() = Some(State {
             library,
@@ -418,6 +412,7 @@ impl Controller {
                 button.setTarget(Some(&target));
                 button.setAction(Some(sel!(togglePanel:)));
             }
+            button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
         }
         let interface = Interface {
             panel,
@@ -428,6 +423,24 @@ impl Controller {
             self.ivars().interface.set(interface).is_ok(),
             "la interfaz se crea una vez"
         );
+    }
+
+    fn show_quit_menu(&self, status_item: &NSStatusItem) {
+        let mtm = self.mtm();
+        let menu = NSMenu::new(mtm);
+        unsafe {
+            menu.addItemWithTitle_action_keyEquivalent(
+                &ns(text().quit_app),
+                Some(sel!(terminate:)),
+                &ns("q"),
+            )
+        };
+        // Con un menú asignado, el ícono dejaría de abrir el panel: solo se presta
+        status_item.setMenu(Some(&menu));
+        if let Some(button) = status_item.button(mtm) {
+            unsafe { button.performClick(None) };
+        }
+        status_item.setMenu(None);
     }
 
     /// Los avisos de Core Audio llegan en otro hilo; aquí se agrupan y pasan al principal.
@@ -618,6 +631,7 @@ fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
         (text().copy, sel!(copy:), "c"),
         (text().paste, sel!(paste:), "v"),
         (text().select_all, sel!(selectAll:), "a"),
+        (text().quit_app, sel!(terminate:), "q"),
     ] {
         unsafe {
             edit.addItemWithTitle_action_keyEquivalent(

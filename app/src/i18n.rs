@@ -119,8 +119,9 @@ static SPANISH: Text = Text {
     cannot_open: "No se pudo abrir eq-app",
     driver_required: "Sin el driver no se puede ecualizar.",
     driver_missing: "El driver de eq-app no está instalado o no responde.",
-    audio_access_denied: "Permite el acceso en Ajustes del Sistema → Privacidad y seguridad → \
-                          Micrófono y vuelve a abrirla. Solo se usa para leer el audio del Mac.",
+    audio_access_denied: "Falta el permiso para leer el audio del Mac. Actívalo en Ajustes del Sistema → \
+                          Privacidad y seguridad → Grabación de pantalla y audio del sistema, y \
+                          vuelve a abrir la app.",
     canceled: "Se canceló la operación.",
     output_failed: |error| format!("No se pudo usar la salida: {error}"),
     too_many_bands: |max| format!("El máximo es de {max} bandas"),
@@ -188,8 +189,9 @@ static ENGLISH: Text = Text {
     cannot_open: "eq-app couldn’t be opened",
     driver_required: "The equalizer can’t work without the driver.",
     driver_missing: "The eq-app driver isn’t installed or isn’t responding.",
-    audio_access_denied: "Allow access in System Settings → Privacy & Security → Microphone, then \
-                          open it again. It’s only used to read your Mac’s audio.",
+    audio_access_denied: "eq-app isn’t allowed to read your Mac’s audio. Turn it on in System \
+                          Settings → Privacy & Security → Screen & System Audio Recording, then \
+                          open the app again.",
     canceled: "The operation was canceled.",
     output_failed: |error| format!("Couldn’t use the output: {error}"),
     too_many_bands: |max| format!("The maximum is {max} bands"),

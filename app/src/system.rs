@@ -1,4 +1,4 @@
-//! Lo que la app necesita del sistema: driver, permiso de audio e inicio de sesión.
+//! Lo que la app necesita del sistema: driver e inicio de sesión.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,9 +6,6 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use block2::RcBlock;
-use objc2::runtime::Bool;
-use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_foundation::NSBundle;
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
@@ -83,21 +80,6 @@ pub fn wait_for_virtual_device(timeout: Duration) -> Option<DeviceId> {
             return None;
         }
         thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// macOS trata la salida virtual como un micrófono. `done` puede llegar en otro hilo.
-pub fn request_audio_access(done: impl Fn(bool) + 'static) {
-    let audio = unsafe { AVMediaTypeAudio }.expect("AVFoundation define el tipo de audio");
-    match unsafe { AVCaptureDevice::authorizationStatusForMediaType(audio) } {
-        AVAuthorizationStatus::Authorized => done(true),
-        AVAuthorizationStatus::NotDetermined => {
-            let handler = RcBlock::new(move |granted: Bool| done(granted.as_bool()));
-            unsafe {
-                AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &handler)
-            };
-        }
-        _ => done(false),
     }
 }
 

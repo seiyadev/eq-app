@@ -1,23 +1,23 @@
-//! Driver de audio virtual: macOS le entrega el audio y la app lo lee.
+//! Driver de una salida virtual. No toca el audio: la app lo captura con un tap.
 
 mod device;
 mod ffi;
 mod properties;
-mod ring;
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::time::Duration;
 
 use objc2_core_audio::*;
 use objc2_core_foundation::{CFUUID, CFUUIDBytes};
 
 use device::{DEVICE, SAMPLE_RATES};
 use ffi::*;
-use properties::{Change, DEVICE_ID, INPUT_STREAM, OUTPUT_STREAM, PLUGIN, VOLUME};
-use ring::CHANNELS;
+use properties::{Change, DEVICE_ID, PLUGIN, VOLUME};
 
 const OK: OSStatus = 0;
+const OWNER_GRACE: Duration = Duration::from_secs(1);
 const E_NOINTERFACE: i32 = 0x80000004u32 as i32;
 
 const fn uuid(b: [u8; 16]) -> CFUUIDBytes {
@@ -42,8 +42,8 @@ static INTERFACE: DriverInterface = DriverInterface {
     Initialize: initialize,
     CreateDevice: create_device,
     DestroyDevice: destroy_device,
-    AddDeviceClient: device_client,
-    RemoveDeviceClient: device_client,
+    AddDeviceClient: add_client,
+    RemoveDeviceClient: remove_client,
     PerformDeviceConfigurationChange: perform_change,
     AbortDeviceConfigurationChange: abort_change,
     HasProperty: has_property,
@@ -121,11 +121,32 @@ unsafe extern "C" fn destroy_device(_driver: DriverRef, _device: AudioObjectID) 
     kAudioHardwareUnsupportedOperationError
 }
 
-unsafe extern "C" fn device_client(
+unsafe extern "C" fn add_client(
     _driver: DriverRef,
     device: AudioObjectID,
-    _client: *const AudioServerPlugInClientInfo,
+    client: *const AudioServerPlugInClientInfo,
 ) -> OSStatus {
+    let client = unsafe { &*client };
+    DEVICE.add_client(client.mClientID, client.mProcessID);
+    check_device(device)
+}
+
+/// También se llama si el proceso falla: así el Mac no se queda mudo.
+unsafe extern "C" fn remove_client(
+    _driver: DriverRef,
+    device: AudioObjectID,
+    client: *const AudioServerPlugInClientInfo,
+) -> OSStatus {
+    DEVICE.remove_client(unsafe { (*client).mClientID });
+    if let Some(owner) = DEVICE.missing_owner() {
+        // Al cambiar de frecuencia, el host quita y repone a todos los clientes
+        std::thread::spawn(move || {
+            std::thread::sleep(OWNER_GRACE);
+            if DEVICE.release(owner) {
+                notify(DEVICE_ID, properties::VISIBILITY);
+            }
+        });
+    }
     check_device(device)
 }
 
@@ -237,7 +258,7 @@ unsafe extern "C" fn get_property_data(
 unsafe extern "C" fn set_property_data(
     _driver: DriverRef,
     object: AudioObjectID,
-    _pid: i32,
+    pid: i32,
     address: *const AudioObjectPropertyAddress,
     _qualifier_size: u32,
     _qualifier: *const c_void,
@@ -245,7 +266,7 @@ unsafe extern "C" fn set_property_data(
     data: *const c_void,
 ) -> OSStatus {
     let selector = unsafe { (*address).mSelector };
-    match unsafe { properties::set(object, selector, data, size as usize) } {
+    match unsafe { properties::set(object, selector, pid, data, size as usize) } {
         Ok(Change::SampleRate(rate)) => {
             if rate != DEVICE.sample_rate() {
                 // El host no admite esta petición desde dentro de su propia llamada
@@ -266,25 +287,7 @@ unsafe extern "C" fn set_property_data(
             OK
         }
         Ok(Change::Applied(selectors)) => {
-            let addresses: Vec<_> = selectors
-                .iter()
-                .map(|&selector| AudioObjectPropertyAddress {
-                    mSelector: selector,
-                    mScope: kAudioObjectPropertyScopeGlobal,
-                    mElement: kAudioObjectPropertyElementMain,
-                })
-                .collect();
-            let host = HOST.load(Ordering::Acquire).cast_const();
-            if let Some(interface) = unsafe { host.as_ref() } {
-                unsafe {
-                    (interface.PropertiesChanged)(
-                        host,
-                        object,
-                        addresses.len() as u32,
-                        addresses.as_ptr(),
-                    )
-                };
-            }
+            notify(object, selectors);
             OK
         }
         Err(status) => status,
@@ -331,8 +334,7 @@ unsafe extern "C" fn will_do_io(
     in_place: *mut Boolean,
 ) -> OSStatus {
     unsafe {
-        *will_do = (operation == AudioServerPlugInIOOperation::ReadInput.0
-            || operation == AudioServerPlugInIOOperation::WriteMix.0) as Boolean;
+        *will_do = (operation == AudioServerPlugInIOOperation::WriteMix.0) as Boolean;
         *in_place = 1;
     }
     check_device(device)
@@ -352,30 +354,32 @@ unsafe extern "C" fn io_boundary(
 unsafe extern "C" fn do_io(
     _driver: DriverRef,
     device: AudioObjectID,
-    stream: AudioObjectID,
+    _stream: AudioObjectID,
     _client: u32,
-    operation: u32,
-    frames: u32,
-    cycle: *const IOCycleInfo,
-    buffer: *mut c_void,
+    _operation: u32,
+    _frames: u32,
+    _cycle: *const IOCycleInfo,
+    _buffer: *mut c_void,
     _secondary: *mut c_void,
 ) -> OSStatus {
-    if buffer.is_null() {
-        return check_device(device);
-    }
-    let cycle = unsafe { &*cycle };
-    let samples =
-        unsafe { std::slice::from_raw_parts_mut(buffer.cast::<f32>(), frames as usize * CHANNELS) };
-    match (stream, AudioServerPlugInIOOperation(operation)) {
-        (INPUT_STREAM, AudioServerPlugInIOOperation::ReadInput) => {
-            DEVICE.read(cycle.mInputTime.mSampleTime as i64, samples);
-        }
-        (OUTPUT_STREAM, AudioServerPlugInIOOperation::WriteMix) => {
-            DEVICE.write(cycle.mOutputTime.mSampleTime as i64, samples);
-        }
-        _ => {}
-    }
     check_device(device)
+}
+
+fn notify(object: AudioObjectID, selectors: &[AudioObjectPropertySelector]) {
+    let addresses: Vec<_> = selectors
+        .iter()
+        .map(|&selector| AudioObjectPropertyAddress {
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        })
+        .collect();
+    let host = HOST.load(Ordering::Acquire).cast_const();
+    if let Some(interface) = unsafe { host.as_ref() } {
+        unsafe {
+            (interface.PropertiesChanged)(host, object, addresses.len() as u32, addresses.as_ptr())
+        };
+    }
 }
 
 fn check_device(device: AudioObjectID) -> OSStatus {

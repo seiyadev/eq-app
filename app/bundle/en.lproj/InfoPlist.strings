@@ -1,1 +1,1 @@
-"NSMicrophoneUsageDescription" = "eq-app reads your Mac’s audio from its virtual output to equalize it. It doesn’t use your microphone.";
+"NSAudioCaptureUsageDescription" = "eq-app reads the audio playing on your Mac to equalize it. It doesn’t record it or use the microphone.";

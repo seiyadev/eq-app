@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(condition)                                                          \
     do {                                                                          \
@@ -76,7 +77,7 @@ static void check_sizes(void) {
         kAudioBooleanControlPropertyValue,
     };
     int found = 0;
-    for (AudioObjectID object = 1; object <= 6; object++) {
+    for (AudioObjectID object = 1; object <= 5; object++) {
         for (size_t i = 0; i < sizeof selectors / sizeof *selectors; i++) {
             AudioObjectPropertyAddress address = {selectors[i], kAudioObjectPropertyScopeOutput, 0};
             if (!(*driver)->HasProperty(driver, object, 0, &address)) continue;
@@ -87,7 +88,7 @@ static void check_sizes(void) {
             found++;
         }
     }
-    CHECK(found > 30);
+    CHECK(found > 25);
 }
 
 static void check_uid(AudioObjectID device) {
@@ -115,33 +116,66 @@ static void check_sample_rate(AudioObjectID device) {
     CHECK(rate == 96000);
 }
 
-// A volumen máximo, el segundo bloque (ya sin rampa) debe salir intacto
-static void check_audio(AudioObjectID device) {
-    AudioObjectID output, input, controls[2];
-    get(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, sizeof output, &output);
-    get(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, sizeof input, &input);
-    get(device, kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal, sizeof controls, controls);
-    Float32 volume = 1;
-    set(controls[0], kAudioLevelControlPropertyScalarValue, sizeof volume, &volume);
+static void check_io(AudioObjectID device) {
+    AudioObjectID output = 0;
+    CHECK(get(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, sizeof output, &output) ==
+          sizeof output);
+    // Sin entradas: macOS no debe tratarla como un micrófono
+    AudioObjectID input = 0;
+    CHECK(get(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, sizeof input, &input) == 0);
 
     CHECK((*driver)->StartIO(driver, device, 1) == 0);
-    for (int block = 0; block < 2; block++) {
-        Float32 original[FRAMES * 2], written[FRAMES * 2], read[FRAMES * 2];
-        for (int i = 0; i < FRAMES * 2; i++) original[i] = written[i] = (Float32)(i - FRAMES) / FRAMES;
-        AudioServerPlugInIOCycleInfo cycle = {0};
-        cycle.mInputTime.mSampleTime = cycle.mOutputTime.mSampleTime = block * FRAMES;
-        CHECK((*driver)->DoIOOperation(driver, device, output, 1, kAudioServerPlugInIOOperationWriteMix, FRAMES,
-                                       &cycle, written, NULL) == 0);
-        CHECK((*driver)->DoIOOperation(driver, device, input, 1, kAudioServerPlugInIOOperationReadInput, FRAMES,
-                                       &cycle, read, NULL) == 0);
-        if (block == 1) CHECK(memcmp(original, read, sizeof read) == 0);
-    }
-
+    Float32 samples[FRAMES * 2] = {0};
+    AudioServerPlugInIOCycleInfo cycle = {0};
+    CHECK((*driver)->DoIOOperation(driver, device, output, 1, kAudioServerPlugInIOOperationWriteMix, FRAMES, &cycle,
+                                   samples, NULL) == 0);
     Float64 sample = -1;
     UInt64 host_time = 0, seed = 0;
     CHECK((*driver)->GetZeroTimeStamp(driver, device, 1, &sample, &host_time, &seed) == 0);
     CHECK(sample >= 0 && host_time > 0 && seed > 0);
     CHECK((*driver)->StopIO(driver, device, 1) == 0);
+}
+
+static UInt32 is_hidden(AudioObjectID device) {
+    UInt32 hidden = 0;
+    get(device, kAudioDevicePropertyIsHidden, kAudioObjectPropertyScopeGlobal, sizeof hidden, &hidden);
+    return hidden;
+}
+
+static void add(AudioObjectID device, UInt32 client, pid_t pid) {
+    AudioServerPlugInClientInfo info = {.mClientID = client, .mProcessID = pid};
+    CHECK((*driver)->AddDeviceClient(driver, device, &info) == 0);
+}
+
+static void drop(AudioObjectID device, UInt32 client, pid_t pid) {
+    AudioServerPlugInClientInfo info = {.mClientID = client, .mProcessID = pid};
+    CHECK((*driver)->RemoveDeviceClient(driver, device, &info) == 0);
+}
+
+// La salida solo es visible mientras viva el proceso que la reclamó
+static void check_owner(AudioObjectID device) {
+    enum { APP = 100, OTHER = 200, GRACE_US = 1300000 };
+    AudioObjectPropertyAddress address = {'eqow', kAudioObjectPropertyScopeGlobal, 0};
+    CFStringRef value = CFSTR("1");
+    CHECK(is_hidden(device));
+    add(device, 1, APP);
+    add(device, 2, OTHER);
+    CHECK((*driver)->SetPropertyData(driver, device, APP, &address, 0, NULL, sizeof value, &value) == 0);
+    CHECK(!is_hidden(device));
+
+    // Cerrar uno de sus clientes, o cerrar otra app, no la oculta
+    add(device, 3, APP);
+    drop(device, 3, APP);
+    drop(device, 2, OTHER);
+    // Un cambio de frecuencia quita y repone a todos
+    drop(device, 1, APP);
+    add(device, 4, APP);
+    usleep(GRACE_US);
+    CHECK(!is_hidden(device));
+
+    drop(device, 4, APP);
+    usleep(GRACE_US);
+    CHECK(is_hidden(device));
 }
 
 int main(int argc, char **argv) {
@@ -160,8 +194,9 @@ int main(int argc, char **argv) {
     CHECK(device);
     check_sizes();
     check_uid(device);
+    check_owner(device);
     check_sample_rate(device);
-    check_audio(device);
+    check_io(device);
     puts("Driver correcto");
     return 0;
 }

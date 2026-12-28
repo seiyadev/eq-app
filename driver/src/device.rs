@@ -1,22 +1,24 @@
-//! Estado de la salida virtual: reloj, volumen y transporte de audio.
+//! Estado de la salida virtual: reloj, volumen y dueño.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use crate::ring::{CHANNELS, FRAMES, Ring};
-
+/// Frames entre dos marcas de tiempo del reloj.
+pub const CLOCK_PERIOD: u32 = 16384;
 pub const SAMPLE_RATES: [f64; 6] = [44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0];
 pub const MIN_DB: f32 = -64.0;
 
 pub struct Device {
-    ring: Ring,
     sample_rate: AtomicU64,
     anchor: AtomicU64,
     clock_seed: AtomicU64,
     volume: AtomicU32,
-    applied_gain: AtomicU32,
     pub muted: AtomicBool,
     running: Mutex<u32>,
+    /// Proceso de la app que lee el audio; 0 si no hay ninguno.
+    owner: AtomicI32,
+    /// Clientes conectados: (cliente, proceso). Un proceso puede tener varios.
+    clients: Mutex<Vec<(u32, i32)>>,
 }
 
 pub static DEVICE: Device = Device::new();
@@ -24,15 +26,14 @@ pub static DEVICE: Device = Device::new();
 impl Device {
     const fn new() -> Self {
         Self {
-            ring: Ring::new(),
             sample_rate: AtomicU64::new(48000f64.to_bits()),
             anchor: AtomicU64::new(0),
             clock_seed: AtomicU64::new(1),
-            // A la mitad: evita un susto con audífonos la primera vez
-            volume: AtomicU32::new(0.5f32.to_bits()),
-            applied_gain: AtomicU32::new(0),
+            volume: AtomicU32::new(1f32.to_bits()),
             muted: AtomicBool::new(false),
             running: Mutex::new(0),
+            owner: AtomicI32::new(0),
+            clients: Mutex::new(Vec::new()),
         }
     }
 
@@ -57,6 +58,44 @@ impl Device {
         }
     }
 
+    /// Sin la app nadie reproduce el audio, así que la salida se oculta.
+    pub fn is_visible(&self) -> bool {
+        self.owner.load(Relaxed) != 0
+    }
+
+    pub fn claim(&self, pid: i32) {
+        self.owner.store(pid, Relaxed);
+    }
+
+    pub fn add_client(&self, client: u32, pid: i32) {
+        self.clients.lock().unwrap().push((client, pid));
+    }
+
+    pub fn remove_client(&self, client: u32) {
+        self.clients.lock().unwrap().retain(|&(id, _)| id != client);
+    }
+
+    /// El dueño, si ya no tiene ningún cliente conectado.
+    pub fn missing_owner(&self) -> Option<i32> {
+        let owner = self.owner.load(Relaxed);
+        let connected = self
+            .clients
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(_, pid)| pid == owner);
+        (owner != 0 && !connected).then_some(owner)
+    }
+
+    /// Devuelve `true` si `pid` seguía siendo el dueño ausente.
+    pub fn release(&self, pid: i32) -> bool {
+        self.missing_owner() == Some(pid)
+            && self
+                .owner
+                .compare_exchange(pid, 0, Relaxed, Relaxed)
+                .is_ok()
+    }
+
     pub fn is_running(&self) -> bool {
         *self.running.lock().unwrap() > 0
     }
@@ -75,7 +114,6 @@ impl Device {
     }
 
     fn restart_clock(&self) {
-        self.ring.reset();
         self.anchor.store(host_time(), Relaxed);
     }
 
@@ -88,43 +126,15 @@ impl Device {
         );
         (sample, anchor + elapsed, self.clock_seed.load(Relaxed))
     }
-
-    pub fn write(&self, start: i64, buffer: &mut [f32]) {
-        let target = if self.muted.load(Relaxed) {
-            0.0
-        } else {
-            scalar_to_gain(self.volume())
-        };
-        let previous = f32::from_bits(self.applied_gain.swap(target.to_bits(), Relaxed));
-        ramp_gain(buffer, previous, target);
-        self.ring.write(start, buffer);
-    }
-
-    pub fn read(&self, start: i64, buffer: &mut [f32]) {
-        self.ring.read(start, buffer);
-    }
 }
 
 fn last_period(elapsed_ticks: u64, ticks_per_frame: f64) -> (f64, u64) {
-    let ticks_per_period = ticks_per_frame * FRAMES as f64;
+    let ticks_per_period = ticks_per_frame * CLOCK_PERIOD as f64;
     let periods = (elapsed_ticks as f64 / ticks_per_period).floor();
-    (periods * FRAMES as f64, (periods * ticks_per_period) as u64)
-}
-
-/// Cambia el volumen de forma gradual; un salto brusco suena como clic.
-fn ramp_gain(buffer: &mut [f32], from: f32, to: f32) {
-    let frames = buffer.len() / CHANNELS;
-    let step = (to - from) / frames.max(1) as f32;
-    for (i, frame) in buffer.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
-        let gain = if from == to {
-            to
-        } else {
-            from + step * (i + 1) as f32
-        };
-        for sample in frame {
-            *sample *= gain;
-        }
-    }
+    (
+        periods * CLOCK_PERIOD as f64,
+        (periods * ticks_per_period) as u64,
+    )
 }
 
 // El oído percibe el volumen en escala logarítmica; la raíz da más recorrido útil
@@ -134,14 +144,6 @@ pub fn scalar_to_db(scalar: f32) -> f32 {
 
 pub fn db_to_scalar(db: f32) -> f32 {
     (1.0 - db.clamp(MIN_DB, 0.0) / MIN_DB).powi(2)
-}
-
-fn scalar_to_gain(scalar: f32) -> f32 {
-    if scalar <= 0.0 {
-        0.0
-    } else {
-        10f32.powf(scalar_to_db(scalar) / 20.0)
-    }
 }
 
 #[repr(C)]
@@ -170,19 +172,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_volume_is_bit_exact() {
-        let original: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.1).sin()).collect();
-        let mut buffer = original.clone();
-        ramp_gain(&mut buffer, scalar_to_gain(1.0), scalar_to_gain(1.0));
-        assert_eq!(buffer, original);
-    }
-
-    #[test]
     fn volume_curve_round_trips() {
         for scalar in [0.0, 0.1, 0.5, 0.9, 1.0] {
             assert!((db_to_scalar(scalar_to_db(scalar)) - scalar).abs() < 1e-5);
         }
-        assert_eq!(scalar_to_gain(0.0), 0.0);
     }
 
     #[test]
@@ -190,7 +183,7 @@ mod tests {
         // 24 MHz a 44.1 kHz durante 10 horas
         let ticks_per_frame = 24e6 / 44100.0;
         let (sample, ticks) = last_period(24_000_000 * 36_000, ticks_per_frame);
-        assert_eq!(sample % FRAMES as f64, 0.0);
+        assert_eq!(sample % CLOCK_PERIOD as f64, 0.0);
         assert!((ticks as f64 / ticks_per_frame - sample).abs() < 0.01);
     }
 }

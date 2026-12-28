@@ -20,4 +20,6 @@ codesign --verify --deep --strict "$app"
 
 ln -s /Applications "$folder/Applications"
 hdiutil create -quiet -ov -volname eq-app -srcfolder "$folder" -format UDZO target/bundle/eq-app.dmg
+# Sin esto, Spotlight muestra una segunda eq-app
+rm -rf "$folder"
 echo "Listo: target/bundle/eq-app.dmg"

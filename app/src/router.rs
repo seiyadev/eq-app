@@ -1,13 +1,8 @@
 //! Decide a qué salida real va el audio y reacciona cuando algo cambia.
 
-use std::collections::HashMap;
-
-use crate::engine::{Engine, VIRTUAL_UID, match_sample_rate};
+use crate::engine::{self, Engine, VIRTUAL_UID, match_sample_rate};
 use crate::eq::{self, Controller, Settings};
-use crate::hal::{self, DeviceId, Listener, Output, Result};
-
-// Para una salida nueva: audible, pero sin sobresaltos con audífonos
-const INITIAL_VOLUME: f32 = 0.5;
+use crate::hal::{self, DeviceId, Listener, Output, Result, Volume};
 
 pub struct Router {
     virtual_device: DeviceId,
@@ -15,8 +10,7 @@ pub struct Router {
     /// La elegida; se conserva aunque se desconecte, para volver a ella.
     preferred: String,
     active: Option<Active>,
-    volumes: HashMap<String, f32>,
-    _listeners: [Listener; 3],
+    _listeners: [Listener; 5],
 }
 
 struct Active {
@@ -24,12 +18,17 @@ struct Active {
     rate: f64,
     controller: Controller,
     _engine: Engine,
-    _rate_listener: Listener,
+    /// Último volumen visto en la salida virtual y en la real.
+    volumes: Option<(Volume, Volume)>,
+    _listeners: Vec<Listener>,
 }
 
 impl Router {
-    pub fn new(virtual_device: DeviceId, settings: Settings) -> Result<Self> {
+    /// `None` si falta el permiso para capturar el audio.
+    pub fn new(virtual_device: DeviceId, settings: Settings) -> Result<Option<Self>> {
+        // Antes de reclamarla: al aparecer podría cambiar la salida predeterminada
         let default = hal::default_output()?;
+        hal::claim_virtual_output(virtual_device)?;
         let preferred = if default == virtual_device {
             String::new()
         } else {
@@ -40,15 +39,23 @@ impl Router {
             settings,
             preferred,
             active: None,
-            volumes: HashMap::new(),
             _listeners: [
                 Listener::devices()?,
                 Listener::default_output()?,
                 Listener::sample_rate(virtual_device)?,
+                Listener::volume(virtual_device)?,
+                Listener::mute(virtual_device)?,
             ],
         };
+        // Se comprueba antes de tomar el audio del Mac, para no dejarlo mudo
+        let outputs = router.outputs()?;
+        if let Some(output) = choose(&outputs, &router.preferred)
+            && !engine::can_capture(virtual_device, output.id)?
+        {
+            return Ok(None);
+        }
         router.sync()?;
-        Ok(router)
+        Ok(Some(router))
     }
 
     pub fn outputs(&self) -> Result<Vec<Output>> {
@@ -80,7 +87,13 @@ impl Router {
     /// Lleva el estado real al deseado. Repetirla sin cambios no hace nada.
     pub fn sync(&mut self) -> Result<()> {
         let default = hal::default_output()?;
-        if default != self.virtual_device
+        let hidden = hal::is_hidden(self.virtual_device)?;
+        if hidden {
+            hal::claim_virtual_output(self.virtual_device)?;
+        }
+        // Si estaba oculta, el cambio lo hizo macOS y no la persona
+        if !hidden
+            && default != self.virtual_device
             && let Ok(uid) = hal::uid(default)
             && !is_own(&uid)
         {
@@ -107,17 +120,20 @@ impl Router {
         if default != self.virtual_device {
             hal::set_default_output(self.virtual_device)?;
         }
-        Ok(())
+        self.sync_volume()
     }
 
     fn start(&mut self, output: Output, rate: f64) -> Result<()> {
-        let volume = self
-            .volumes
-            .get(&output.uid)
-            .copied()
-            .unwrap_or(INITIAL_VOLUME);
-        hal::set_volume(self.virtual_device, volume)?;
-        let rate_listener = Listener::sample_rate(output.id)?;
+        let mut listeners = vec![Listener::sample_rate(output.id)?];
+        let volumes = match hal::volume(output.id) {
+            Some(volume) => {
+                hal::set_volume(self.virtual_device, volume)?;
+                listeners.extend(Listener::volume(output.id));
+                listeners.extend(Listener::mute(output.id));
+                Some((volume, volume))
+            }
+            None => None,
+        };
         let (controller, mut processor) = eq::create(&self.settings, rate);
         let engine = Engine::start(self.virtual_device, output.id, rate, move |block| {
             processor.process(block)
@@ -127,17 +143,46 @@ impl Router {
             rate,
             controller,
             _engine: engine,
-            _rate_listener: rate_listener,
+            volumes,
+            _listeners: listeners,
         });
         Ok(())
     }
 
     fn stop(&mut self) {
-        if let Some(active) = self.active.take()
-            && let Ok(volume) = hal::volume(self.virtual_device)
-        {
-            self.volumes.insert(active.output.uid, volume);
+        self.active = None;
+    }
+
+    /// La app nunca atenúa: evita un doble volumen. Las teclas mueven el de la
+    /// salida real; si macOS no puede controlarlo, la virtual queda al 100 %.
+    fn sync_volume(&mut self) -> Result<()> {
+        let Some(active) = &mut self.active else {
+            return Ok(());
+        };
+        let Some(shown) = hal::volume(self.virtual_device) else {
+            return Ok(());
+        };
+        let (Some(seen), Some(real)) = (active.volumes, hal::volume(active.output.id)) else {
+            const FULL: Volume = Volume {
+                level: 1.0,
+                muted: false,
+            };
+            return if shown == FULL {
+                Ok(())
+            } else {
+                hal::set_volume(self.virtual_device, FULL)
+            };
+        };
+        if shown != seen.0 {
+            hal::set_volume(active.output.id, shown)?;
+        } else if real != seen.1 {
+            hal::set_volume(self.virtual_device, real)?;
+        } else {
+            return Ok(());
         }
+        // Se relee: el dispositivo puede redondear el valor
+        active.volumes = hal::volume(self.virtual_device).zip(hal::volume(active.output.id));
+        Ok(())
     }
 }
 
@@ -215,7 +260,9 @@ mod tests {
         let original_rate = hal::sample_rate(original).unwrap();
         let (sender, changes) = mpsc::channel();
         hal::notify_changes_to(sender);
-        let mut router = Router::new(virtual_device, Settings::default()).unwrap();
+        let mut router = Router::new(virtual_device, Settings::default())
+            .unwrap()
+            .expect("falta el permiso");
         assert_eq!(hal::default_output().unwrap(), virtual_device);
 
         // Atiende avisos hasta cumplir la condición, como hace la app
@@ -251,6 +298,23 @@ mod tests {
         hal::set_default_output(original).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         settle(&|_| hal::default_output() == Ok(virtual_device));
+
+        // Las teclas mueven el volumen real, y al revés
+        if let Some(volume) = hal::volume(original) {
+            let near = |device, level: f32| {
+                hal::volume(device).is_some_and(|volume| (volume.level - level).abs() < 0.02)
+            };
+            for (from, to, level) in [
+                (virtual_device, original, 0.4),
+                (original, virtual_device, 0.3),
+            ] {
+                hal::set_volume(from, Volume { level, ..volume }).unwrap();
+                settle(&|_| near(to, level));
+                assert!(near(from, level));
+            }
+            hal::set_volume(original, volume).unwrap();
+            settle(&|_| near(virtual_device, volume.level));
+        }
 
         drop(router);
         assert_eq!(hal::default_output().unwrap(), original);

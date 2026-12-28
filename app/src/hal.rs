@@ -194,38 +194,46 @@ pub fn notify_changes_to(sender: Sender<()>) {
 /// Observa una propiedad hasta que se suelta.
 pub struct Listener {
     object: AudioObjectID,
-    selector: AudioObjectPropertySelector,
+    address: AudioObjectPropertyAddress,
 }
 
 impl Listener {
-    fn new(object: AudioObjectID, selector: AudioObjectPropertySelector) -> Result<Self> {
+    fn new(object: AudioObjectID, address: AudioObjectPropertyAddress) -> Result<Self> {
         check(unsafe {
             AudioObjectAddPropertyListener(
                 object,
-                NonNull::from(&address(selector)),
+                NonNull::from(&address),
                 Some(property_changed),
                 null_mut(),
             )
         })?;
-        Ok(Self { object, selector })
+        Ok(Self { object, address })
     }
 
     pub fn devices() -> Result<Self> {
         Self::new(
             kAudioObjectSystemObject as u32,
-            kAudioHardwarePropertyDevices,
+            address(kAudioHardwarePropertyDevices),
         )
     }
 
     pub fn default_output() -> Result<Self> {
         Self::new(
             kAudioObjectSystemObject as u32,
-            kAudioHardwarePropertyDefaultOutputDevice,
+            address(kAudioHardwarePropertyDefaultOutputDevice),
         )
     }
 
+    pub fn volume(device: DeviceId) -> Result<Self> {
+        Self::new(device, output_address(MAIN_VOLUME))
+    }
+
+    pub fn mute(device: DeviceId) -> Result<Self> {
+        Self::new(device, output_address(kAudioDevicePropertyMute))
+    }
+
     pub fn sample_rate(device: DeviceId) -> Result<Self> {
-        Self::new(device, kAudioDevicePropertyNominalSampleRate)
+        Self::new(device, address(kAudioDevicePropertyNominalSampleRate))
     }
 }
 
@@ -234,7 +242,7 @@ impl Drop for Listener {
         unsafe {
             AudioObjectRemovePropertyListener(
                 self.object,
-                NonNull::from(&address(self.selector)),
+                NonNull::from(&self.address),
                 Some(property_changed),
                 null_mut(),
             )
@@ -254,19 +262,75 @@ unsafe extern "C-unwind" fn property_changed(
     0
 }
 
-fn volume_address() -> AudioObjectPropertyAddress {
+pub fn is_hidden(device: DeviceId) -> Result<bool> {
+    let hidden: u32 = unsafe { get(device, kAudioDevicePropertyIsHidden, None)? };
+    Ok(hidden != 0)
+}
+
+/// Pide al driver que muestre la salida virtual mientras viva este proceso.
+pub fn claim_virtual_output(device: DeviceId) -> Result<()> {
+    let value = CFString::from_static_str("1");
+    unsafe { set(device, u32::from_be_bytes(*b"eqow"), &raw const *value)? };
+    // El sistema tarda un instante en publicarla
+    for _ in 0..100 {
+        if outputs()?.iter().any(|output| output.id == device) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err(Error(kAudioHardwareNotReadyError))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Volume {
+    pub level: f32,
+    pub muted: bool,
+}
+
+fn output_address(selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
     AudioObjectPropertyAddress {
         mScope: kAudioObjectPropertyScopeOutput,
-        ..address(kAudioDevicePropertyVolumeScalar)
+        ..address(selector)
     }
 }
 
-pub fn volume(device: DeviceId) -> Result<f32> {
-    unsafe { get_at(device, volume_address(), None) }
+// Volumen general aunque el dispositivo solo tenga control por canal
+const MAIN_VOLUME: AudioObjectPropertySelector = u32::from_be_bytes(*b"vmvc");
+
+fn is_settable(device: DeviceId, address: AudioObjectPropertyAddress) -> bool {
+    let mut settable = 0;
+    let status = unsafe {
+        AudioObjectIsPropertySettable(
+            device,
+            NonNull::from(&address),
+            NonNull::from(&mut settable),
+        )
+    };
+    status == 0 && settable != 0
 }
 
-pub fn set_volume(device: DeviceId, volume: f32) -> Result<()> {
-    unsafe { set_at(device, volume_address(), volume) }
+/// `None` si macOS no puede controlar su volumen, como en muchos DAC.
+pub fn volume(device: DeviceId) -> Option<Volume> {
+    let address = output_address(MAIN_VOLUME);
+    if !is_settable(device, address) {
+        return None;
+    }
+    let level = unsafe { get_at(device, address, None) }.ok()?;
+    let muted: u32 =
+        unsafe { get_at(device, output_address(kAudioDevicePropertyMute), None) }.unwrap_or(0);
+    Some(Volume {
+        level,
+        muted: muted != 0,
+    })
+}
+
+pub fn set_volume(device: DeviceId, volume: Volume) -> Result<()> {
+    unsafe { set_at(device, output_address(MAIN_VOLUME), volume.level)? };
+    let mute = output_address(kAudioDevicePropertyMute);
+    if is_settable(device, mute) {
+        unsafe { set_at(device, mute, volume.muted as u32)? };
+    }
+    Ok(())
 }
 
 pub fn default_output() -> Result<DeviceId> {

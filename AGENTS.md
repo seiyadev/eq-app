@@ -36,8 +36,8 @@ Adaptados de [andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpa
 
 ## Arquitectura
 
-- `driver/`: AudioServerPlugIn. Publica la salida virtual "eq-app". Solo transporta audio y aplica volumen y silencio.
-- `app/`: captura la salida virtual, aplica el EQ y reproduce en el dispositivo real. Contiene UI y presets.
+- `driver/`: AudioServerPlugIn. Publica la salida virtual "eq-app", solo visible mientras la app vive. No procesa audio.
+- `app/`: captura la salida virtual con un process tap (sin micrófono), aplica el EQ y reproduce en el dispositivo real. Contiene UI y presets.
 - `app/bundle/*.lproj`: textos que macOS muestra en nombre de la app (permiso de audio).
 - `scripts/`: compilar, instalar y desinstalar.
 

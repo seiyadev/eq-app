@@ -1,12 +1,16 @@
-//! Lleva el audio de la salida virtual al dispositivo real.
+//! Captura lo que suena en la salida virtual y lo lleva al dispositivo real.
 
 use std::ffi::CStr;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::sleep;
 use std::time::Duration;
 
+use objc2::AllocAnyThread;
 use objc2_core_audio::*;
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType};
+use objc2_foundation::{NSArray, NSString};
 
 use crate::hal::{self, DeviceId, IoProc, Result, check};
 
@@ -14,11 +18,14 @@ pub const VIRTUAL_UID: &str = "dev.seiyadev.eq-app.device";
 pub const BRIDGE_UID: &str = "dev.seiyadev.eq-app.bridge";
 const CHANNELS: usize = 2;
 const MAX_FRAMES: usize = 16384;
+const MACH_RCV_TIMED_OUT: i32 = 0x1000_4003;
+const PERMISSION_ATTEMPTS: u32 = 5;
 
 pub struct Engine {
     // El orden importa: primero se detiene el audio y luego se destruye el dispositivo
     _io: IoProc,
     _aggregate: Aggregate,
+    _tap: Tap,
 }
 
 impl Engine {
@@ -30,10 +37,11 @@ impl Engine {
         mut process: impl FnMut(&mut [f32]) + Send + 'static,
     ) -> Result<Self> {
         match_sample_rate(virtual_device, rate)?;
-        let aggregate = Aggregate::new(&hal::uid(output)?)?;
+        let tap = Tap::new()?;
+        let aggregate = Aggregate::new(&hal::uid(output)?, &tap)?;
         let mut block = vec![0.0; MAX_FRAMES * CHANNELS];
         let io = IoProc::start(aggregate.0, move |inputs, outputs| {
-            // La salida virtual va al final de la lista; la real, al principio
+            // El tap es la última entrada, tras las que tenga la salida real
             let (Some(input), Some(output)) = (inputs.last(), outputs.first_mut()) else {
                 return;
             };
@@ -48,6 +56,7 @@ impl Engine {
         Ok(Self {
             _io: io,
             _aggregate: aggregate,
+            _tap: tap,
         })
     }
 }
@@ -82,11 +91,76 @@ pub fn match_sample_rate(device: DeviceId, rate: f64) -> Result<()> {
     Err(hal::Error(kAudioHardwareNotReadyError))
 }
 
-/// Dispositivo privado que une la salida real y la virtual en un solo ciclo de audio.
+/// Copia de lo que las apps envían a la salida virtual. No usa el micrófono.
+struct Tap {
+    id: AudioObjectID,
+    uid: String,
+}
+
+impl Tap {
+    /// La primera vez espera a que la persona responda al aviso de permiso.
+    fn new() -> Result<Self> {
+        let description = unsafe {
+            CATapDescription::initExcludingProcesses_andDeviceUID_withStream(
+                CATapDescription::alloc(),
+                &NSArray::new(),
+                &NSString::from_str(VIRTUAL_UID),
+                0,
+            )
+        };
+        unsafe { description.setPrivate(true) };
+        let uid = unsafe { description.UUID() }.UUIDString().to_string();
+        let mut id = 0;
+        check(unsafe { AudioHardwareCreateProcessTap(Some(&description), &mut id) })?;
+        Ok(Self { id, uid })
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        unsafe { AudioHardwareDestroyProcessTap(self.id) };
+    }
+}
+
+/// Sin permiso, macOS entrega silencio en vez de un error. Para distinguirlo se
+/// envía una señal a la salida virtual, que nadie oye, y se comprueba que vuelva.
+pub fn can_capture(virtual_device: DeviceId, output: DeviceId) -> Result<bool> {
+    let heard = Arc::new(AtomicBool::new(false));
+    let flag = heard.clone();
+    let rate = hal::sample_rate(output)?;
+    let listen = move |block: &mut [f32]| {
+        if block.iter().any(|sample| *sample != 0.0) {
+            flag.store(true, Relaxed);
+        }
+        block.fill(0.0);
+    };
+    let mut attempts = 0;
+    let _engine = loop {
+        match Engine::start(virtual_device, output, rate, listen.clone()) {
+            // El aviso de permiso sigue abierto
+            Err(hal::Error(MACH_RCV_TIMED_OUT)) if attempts < PERMISSION_ATTEMPTS => attempts += 1,
+            result => break result?,
+        }
+    };
+    let _signal = IoProc::start(virtual_device, |_, outputs| {
+        for output in outputs {
+            unsafe { hal::samples_mut(output) }.fill(0.1);
+        }
+    })?;
+    for _ in 0..100 {
+        if heard.load(Relaxed) {
+            return Ok(true);
+        }
+        sleep(Duration::from_millis(20));
+    }
+    Ok(false)
+}
+
+/// Dispositivo privado que une la salida real y el tap en un solo ciclo de audio.
 struct Aggregate(DeviceId);
 
 impl Aggregate {
-    fn new(output_uid: &str) -> Result<Self> {
+    fn new(output_uid: &str, tap: &Tap) -> Result<Self> {
         let number = |value: u32| CFNumber::new_i32(value as i32);
         // Core Audio ignora en silencio los CFBoolean: aquí todo va como número
         let yes = number(1);
@@ -96,19 +170,16 @@ impl Aggregate {
             (kAudioSubDeviceUIDKey, &output_uid),
             (kAudioSubDeviceInputChannelsKey, &number(0)),
         ]);
-        let virtual_device = dictionary(&[
+        let tap = dictionary(&[
+            (kAudioSubTapUIDKey, &CFString::from_str(&tap.uid)),
+            (kAudioSubTapDriftCompensationKey, &yes),
             (
-                kAudioSubDeviceUIDKey,
-                &CFString::from_static_str(VIRTUAL_UID),
-            ),
-            (kAudioSubDeviceOutputChannelsKey, &number(0)),
-            (kAudioSubDeviceDriftCompensationKey, &yes),
-            (
-                kAudioSubDeviceDriftCompensationQualityKey,
+                kAudioSubTapDriftCompensationQualityKey,
                 &number(kAudioAggregateDriftCompensationMaxQuality),
             ),
         ]);
-        let devices = CFArray::from_objects(&[&*output, &*virtual_device]);
+        let devices = CFArray::from_objects(&[&*output]);
+        let taps = CFArray::from_objects(&[&*tap]);
         // Un UID por proceso evita chocar con otra instancia
         let uid = CFString::from_str(&format!("{BRIDGE_UID}.{}", std::process::id()));
         let description = dictionary(&[
@@ -118,6 +189,7 @@ impl Aggregate {
                 &CFString::from_static_str("eq-app bridge"),
             ),
             (kAudioAggregateDeviceSubDeviceListKey, &devices),
+            (kAudioAggregateDeviceTapListKey, &taps),
             (kAudioAggregateDeviceMainSubDeviceKey, &output_uid),
             (kAudioAggregateDeviceIsPrivateKey, &yes),
         ]);
@@ -149,8 +221,7 @@ fn dictionary(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::AtomicU64;
 
     use super::*;
 
@@ -158,6 +229,7 @@ mod tests {
     struct ClickDetector {
         coefficient: f64,
         previous: [f64; 2],
+        error: f64,
     }
 
     impl ClickDetector {
@@ -166,13 +238,15 @@ mod tests {
             Self {
                 coefficient,
                 previous: [0.0; 2],
+                error: 0.0,
             }
         }
 
         fn is_click(&mut self, sample: f64) -> bool {
             let expected = self.coefficient * self.previous[0] - self.previous[1];
             self.previous = [sample, self.previous[0]];
-            (sample - expected).abs() > 1e-4
+            self.error = (sample - expected).abs();
+            self.error > 1e-4
         }
     }
 
@@ -216,18 +290,24 @@ mod tests {
             std::env::var("EQ_APP_SECONDS").map_or(20, |value| value.parse().unwrap());
         let virtual_device = hal::device_with_uid(VIRTUAL_UID).unwrap().unwrap();
         let output = hal::default_output().unwrap();
+        hal::claim_virtual_output(virtual_device).unwrap();
         assert_ne!(output, virtual_device);
         let rate = hal::sample_rate(output).unwrap();
 
         let counters: Arc<[AtomicU64; 3]> = Arc::default();
         let shared = counters.clone();
+        let (mut report, mut clicks_seen) = rtrb::RingBuffer::new(4096);
         let mut detector = ClickDetector::new(997.0, rate);
         let settle = rate as u64 * 2;
         let engine = Engine::start(virtual_device, output, rate, move |block| {
             let [frames, clicks, audible] = &*shared;
             for frame in block.as_chunks::<CHANNELS>().0 {
                 let click = detector.is_click(frame[0] as f64);
-                if frames.fetch_add(1, Relaxed) > settle {
+                let index = frames.fetch_add(1, Relaxed);
+                if index > settle {
+                    if click {
+                        let _ = report.push((index, detector.error));
+                    }
                     clicks.fetch_add(click as u64, Relaxed);
                     audible.fetch_add((frame[0].abs() > 1e-3) as u64, Relaxed);
                 }
@@ -248,8 +328,9 @@ mod tests {
         .unwrap();
 
         sleep(Duration::from_secs(seconds));
-        drop(player);
+        // Primero deja de medir: cortar el tono también es un salto
         drop(engine);
+        drop(player);
         let [frames, clicks, audible] = &*counters;
         let (frames, clicks, audible) = (
             frames.load(Relaxed),
@@ -257,6 +338,9 @@ mod tests {
             audible.load(Relaxed),
         );
         println!("{rate} Hz, {frames} frames, {clicks} clics, {audible} con señal");
+        while let Ok((index, error)) = clicks_seen.pop() {
+            println!("  clic en {:.4} s, salto {error:.5}", index as f64 / rate);
+        }
         assert!(
             audible > (seconds - 4) * rate as u64 * 8 / 10,
             "no llegó la señal"

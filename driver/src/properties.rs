@@ -7,17 +7,19 @@ use objc2_core_audio::*;
 use objc2_core_audio_types::*;
 use objc2_core_foundation::{CFRetained, CFString};
 
-use crate::device::{DEVICE, MIN_DB, SAMPLE_RATES, db_to_scalar, scalar_to_db};
-use crate::ring::{CHANNELS, FRAMES};
+use crate::device::{CLOCK_PERIOD, DEVICE, MIN_DB, SAMPLE_RATES, db_to_scalar, scalar_to_db};
+
+const CHANNELS: usize = 2;
 
 pub const PLUGIN: AudioObjectID = kAudioObjectPlugInObject;
 pub const DEVICE_ID: AudioObjectID = 2;
-pub const INPUT_STREAM: AudioObjectID = 3;
-pub const OUTPUT_STREAM: AudioObjectID = 4;
-pub const VOLUME: AudioObjectID = 5;
-pub const MUTE: AudioObjectID = 6;
+pub const OUTPUT_STREAM: AudioObjectID = 3;
+pub const VOLUME: AudioObjectID = 4;
+pub const MUTE: AudioObjectID = 5;
 
 pub const DEVICE_UID: &str = "dev.seiyadev.eq-app.device";
+/// Propiedad propia: el proceso que la escribe se declara dueño de la salida.
+pub const OWNER: AudioObjectPropertySelector = u32::from_be_bytes(*b"eqow");
 const NAME: &str = "eq-app";
 const MANUFACTURER: &str = "seiyadev";
 
@@ -95,7 +97,7 @@ pub fn get(object: AudioObjectID, address: &AudioObjectPropertyAddress) -> Optio
     match object {
         PLUGIN => plugin(address),
         DEVICE_ID => device(address),
-        INPUT_STREAM | OUTPUT_STREAM => stream(object, address),
+        OUTPUT_STREAM => stream(address),
         VOLUME => volume(address),
         MUTE => mute(address),
         _ => None,
@@ -169,9 +171,17 @@ fn device(address: &AudioObjectPropertyAddress) -> Option<Value> {
         kAudioDevicePropertyClockDomain => scalar(0u32),
         kAudioDevicePropertyDeviceIsAlive => scalar(1u32),
         kAudioDevicePropertyDeviceIsRunning => scalar(DEVICE.is_running() as u32),
-        kAudioDevicePropertyIsHidden => scalar(0u32),
+        kAudioDevicePropertyIsHidden => scalar(!DEVICE.is_visible() as u32),
+        kAudioObjectPropertyCustomPropertyInfoList => {
+            list(&[AudioServerPlugInCustomPropertyInfo {
+                mSelector: OWNER,
+                mPropertyDataType: kAudioServerPlugInCustomPropertyDataTypeCFString,
+                mQualifierDataType: kAudioServerPlugInCustomPropertyDataTypeNone,
+            }])
+        }
+        OWNER => text(if DEVICE.is_visible() { "1" } else { "0" }),
         kAudioDevicePropertyWantsControlsRestored => scalar(1u32),
-        kAudioDevicePropertyZeroTimeStampPeriod => scalar(FRAMES as u32),
+        kAudioDevicePropertyZeroTimeStampPeriod => scalar(CLOCK_PERIOD),
         kAudioDevicePropertyNominalSampleRate => scalar(DEVICE.sample_rate()),
         kAudioDevicePropertyAvailableNominalSampleRates => {
             list(&SAMPLE_RATES.map(|rate| AudioValueRange {
@@ -179,12 +189,11 @@ fn device(address: &AudioObjectPropertyAddress) -> Option<Value> {
                 mMaximum: rate,
             }))
         }
-        // Como entrada no se ofrece: solo la lee la app
         kAudioDevicePropertyDeviceCanBeDefaultDevice
         | kAudioDevicePropertyDeviceCanBeDefaultSystemDevice
             if input || output =>
         {
-            scalar(output as u32)
+            scalar((output && DEVICE.is_visible()) as u32)
         }
         kAudioDevicePropertyLatency | kAudioDevicePropertySafetyOffset if input || output => {
             scalar(0u32)
@@ -206,13 +215,11 @@ fn device(address: &AudioObjectPropertyAddress) -> Option<Value> {
                 ],
             })
         }
-        kAudioDevicePropertyStreams if input => list(&[INPUT_STREAM]),
-        kAudioDevicePropertyStreams if output => list(&[OUTPUT_STREAM]),
-        kAudioDevicePropertyStreams => list(&[INPUT_STREAM, OUTPUT_STREAM]),
+        kAudioDevicePropertyStreams if input => list::<AudioObjectID>(&[]),
+        kAudioDevicePropertyStreams => list(&[OUTPUT_STREAM]),
         kAudioObjectPropertyControlList => list(&[VOLUME, MUTE]),
-        kAudioObjectPropertyOwnedObjects if input => list(&[INPUT_STREAM]),
-        kAudioObjectPropertyOwnedObjects if output => list(&[OUTPUT_STREAM, VOLUME, MUTE]),
-        kAudioObjectPropertyOwnedObjects => list(&[INPUT_STREAM, OUTPUT_STREAM, VOLUME, MUTE]),
+        kAudioObjectPropertyOwnedObjects if input => list::<AudioObjectID>(&[]),
+        kAudioObjectPropertyOwnedObjects => list(&[OUTPUT_STREAM, VOLUME, MUTE]),
         _ => None,
     }
 }
@@ -233,15 +240,15 @@ fn format(rate: f64) -> AudioStreamBasicDescription {
 }
 
 #[allow(non_upper_case_globals)]
-fn stream(object: AudioObjectID, address: &AudioObjectPropertyAddress) -> Option<Value> {
+fn stream(address: &AudioObjectPropertyAddress) -> Option<Value> {
     match address.mSelector {
         kAudioObjectPropertyBaseClass => scalar(kAudioObjectClassID),
         kAudioObjectPropertyClass => scalar(kAudioStreamClassID),
         kAudioObjectPropertyOwner => scalar(DEVICE_ID),
         kAudioObjectPropertyOwnedObjects => list::<AudioObjectID>(&[]),
         kAudioStreamPropertyIsActive => scalar(1u32),
-        // 1 es entrada, 0 es salida
-        kAudioStreamPropertyDirection => scalar((object == INPUT_STREAM) as u32),
+        // 0 es salida
+        kAudioStreamPropertyDirection => scalar(0u32),
         kAudioStreamPropertyTerminalType => scalar(kAudioStreamTerminalTypeLine),
         kAudioStreamPropertyStartingChannel => scalar(1u32),
         kAudioStreamPropertyLatency => scalar(0u32),
@@ -310,6 +317,13 @@ fn control(address: &AudioObjectPropertyAddress) -> Option<Value> {
     }
 }
 
+pub const VISIBILITY: &[AudioObjectPropertySelector] = &[
+    kAudioDevicePropertyIsHidden,
+    kAudioDevicePropertyDeviceCanBeDefaultDevice,
+    kAudioDevicePropertyDeviceCanBeDefaultSystemDevice,
+    OWNER,
+];
+
 pub enum Change {
     /// El host debe detener el audio antes de aplicarlo.
     SampleRate(f64),
@@ -321,9 +335,9 @@ pub enum Change {
 pub fn is_settable(object: AudioObjectID, selector: AudioObjectPropertySelector) -> bool {
     matches!(
         (object, selector),
-        (DEVICE_ID, kAudioDevicePropertyNominalSampleRate)
+        (DEVICE_ID, kAudioDevicePropertyNominalSampleRate | OWNER)
             | (
-                INPUT_STREAM | OUTPUT_STREAM,
+                OUTPUT_STREAM,
                 kAudioStreamPropertyVirtualFormat | kAudioStreamPropertyPhysicalFormat
             )
             | (
@@ -340,6 +354,7 @@ pub fn is_settable(object: AudioObjectID, selector: AudioObjectPropertySelector)
 pub unsafe fn set(
     object: AudioObjectID,
     selector: AudioObjectPropertySelector,
+    pid: i32,
     data: *const c_void,
     size: usize,
 ) -> Result<Change, i32> {
@@ -358,8 +373,12 @@ pub unsafe fn set(
     ]);
     unsafe {
         match (object, selector) {
+            (DEVICE_ID, OWNER) => {
+                DEVICE.claim(pid);
+                Ok(Change::Applied(VISIBILITY))
+            }
             (DEVICE_ID, _) => supported_rate(load(data, size)?),
-            (INPUT_STREAM | OUTPUT_STREAM, _) => {
+            (OUTPUT_STREAM, _) => {
                 let requested: AudioStreamBasicDescription = load(data, size)?;
                 if requested != format(requested.mSampleRate) {
                     return Err(kAudioDeviceUnsupportedFormatError);
