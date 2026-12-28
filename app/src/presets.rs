@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -129,9 +129,15 @@ impl Library {
         self.edit(|data| data.selected = name.into())
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "la usará la UI"))]
-    /// Sustituye los ajustes del preset seleccionado.
-    pub fn update_selected(&mut self, preamp_db: f64, bands: Vec<Band>) -> Result<()> {
+    /// Guarda los ajustes en el preset seleccionado. Editar «Flat» crea uno nuevo.
+    pub fn save_selected(&mut self, preamp_db: f64, bands: Vec<Band>) -> Result<()> {
+        if self.data.selected == FLAT {
+            return self.add(Preset {
+                name: "Personalizado".into(),
+                preamp_db,
+                bands,
+            });
+        }
         self.edit_selected(|preset| {
             preset.preamp_db = preamp_db;
             preset.bands = bands;
@@ -165,7 +171,7 @@ impl Library {
         })
     }
 
-    pub fn import(&mut self, name: &str, text: &str) -> Result<()> {
+    fn import(&mut self, name: &str, text: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {
             return Err(Error::EmptyName);
@@ -176,6 +182,15 @@ impl Library {
             preamp_db,
             bands,
         })
+    }
+
+    pub fn import_file(&mut self, path: &Path) -> Result<()> {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        // AutoEQ añade el formato al nombre del modelo
+        self.import(
+            name.trim_end_matches(" ParametricEQ"),
+            &fs::read_to_string(path)?,
+        )
     }
 
     /// Agrega y selecciona; si el nombre existe, le añade un número.
@@ -416,7 +431,7 @@ Filter 10: ON PK Fc 5433 Hz Gain -1.2 dB Q 5.70
         library.rename_selected("Más graves").unwrap();
         let mut bands = library.selected().bands.clone();
         bands[0].gain_db = 9.0;
-        library.update_selected(-9.0, bands).unwrap();
+        library.save_selected(-9.0, bands).unwrap();
 
         let reloaded = folder.load();
         assert_eq!(names(&reloaded), ["Flat", "HD 600", "Más graves"]);
@@ -444,10 +459,6 @@ Filter 10: ON PK Fc 5433 Hz Gain -1.2 dB Q 5.70
             library.rename_selected("Otro"),
             Err(Error::FlatIsFixed)
         ));
-        assert!(matches!(
-            library.update_selected(1.0, vec![]),
-            Err(Error::FlatIsFixed)
-        ));
         library.duplicate_selected().unwrap();
         library.duplicate_selected().unwrap();
         assert_eq!(names(&library), ["Flat", "Flat 2", "Flat 2 2"]);
@@ -460,6 +471,16 @@ Filter 10: ON PK Fc 5433 Hz Gain -1.2 dB Q 5.70
             Err(Error::EmptyName)
         ));
         library.rename_selected("Flat 2 2").unwrap();
+    }
+
+    #[test]
+    fn editing_flat_creates_a_new_preset() {
+        let folder = TestFolder::new("custom");
+        let mut library = folder.load();
+        library.save_selected(-3.0, vec![]).unwrap();
+        assert_eq!(names(&library), ["Flat", "Personalizado"]);
+        assert_eq!(library.selected().preamp_db, -3.0);
+        assert_eq!(library.presets()[0], Preset::flat());
     }
 
     #[test]

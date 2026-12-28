@@ -1,0 +1,657 @@
+//! Une la interfaz con el audio y los presets.
+
+use std::cell::{OnceCell, RefCell};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2_app_kit::*;
+use objc2_foundation::{
+    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
+    ns_string,
+};
+
+use crate::engine::VIRTUAL_UID;
+use crate::eq::{Band, BandKind, MAX_BANDS};
+use crate::hal::{self, Output};
+use crate::presets::{self, Library, Preset};
+use crate::router::Router;
+use crate::ui::curve::CurveEvent;
+use crate::ui::panel::{KINDS, Panel, Snapshot, format_frequency, format_gain, format_q, symbol};
+
+const DEFAULT_RATE: f64 = 48000.0;
+
+struct State {
+    library: Library,
+    /// Copia editable del preset elegido; se guarda al terminar cada gesto.
+    draft: Preset,
+    bypass: bool,
+    router: Router,
+    outputs: Vec<Output>,
+    selected_band: Option<usize>,
+    message: Option<String>,
+}
+
+struct Interface {
+    panel: Panel,
+    popover: Retained<NSPopover>,
+    status_item: Retained<NSStatusItem>,
+}
+
+#[derive(Default)]
+struct Ivars {
+    state: RefCell<Option<State>>,
+    interface: OnceCell<Interface>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "EQController"]
+    #[ivars = Ivars]
+    struct Controller;
+
+    unsafe impl NSObjectProtocol for Controller {}
+
+    unsafe impl NSApplicationDelegate for Controller {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _notification: &NSNotification) {
+            if let Err(error) = self.launch() {
+                let alert = self.alert("No se pudo abrir eq-app", &error.to_string());
+                alert.runModal();
+                NSApplication::sharedApplication(self.mtm()).terminate(None);
+            }
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            // AppKit no ejecuta destructores al salir; esto devuelve la salida real
+            drop(self.ivars().state.take());
+        }
+    }
+
+    impl Controller {
+        #[unsafe(method(togglePanel:))]
+        fn toggle_panel(&self, _sender: Option<&AnyObject>) {
+            let Some(interface) = self.ivars().interface.get() else { return };
+            if interface.popover.isShown() {
+                interface.popover.close();
+            } else if let Some(button) = interface.status_item.button(self.mtm()) {
+                self.refresh();
+                // Sin activar la app, los campos no reciben el teclado
+                NSApplication::sharedApplication(self.mtm()).activate();
+                interface.popover.showRelativeToRect_ofView_preferredEdge(
+                    button.bounds(),
+                    &button,
+                    NSRectEdge::MinY,
+                );
+            }
+        }
+
+        #[unsafe(method(selectOutput:))]
+        fn select_output(&self, sender: &NSPopUpButton) {
+            let index = sender.indexOfSelectedItem() as usize;
+            self.update(|state| {
+                if let Some(output) = state.outputs.get(index) {
+                    state.router.select(&output.uid).map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(toggleEnabled:))]
+        fn toggle_enabled(&self, sender: &NSSwitch) {
+            let bypass = sender.state() == NSControlStateValueOff;
+            self.update(|state| {
+                state.bypass = bypass;
+                Ok(())
+            });
+        }
+
+        #[unsafe(method(selectPreset:))]
+        fn select_preset(&self, sender: &NSPopUpButton) {
+            let index = sender.indexOfSelectedItem() as usize;
+            self.end_editing();
+            self.edit_library(|library| match library.presets().get(index) {
+                Some(preset) => library.select(&preset.name.clone()),
+                None => Ok(()),
+            });
+        }
+
+        #[unsafe(method(duplicatePreset:))]
+        fn duplicate_preset(&self, _sender: Option<&AnyObject>) {
+            self.end_editing();
+            self.edit_library(Library::duplicate_selected);
+        }
+
+        #[unsafe(method(renamePreset:))]
+        fn rename_preset(&self, _sender: Option<&AnyObject>) {
+            self.end_editing();
+            let Some(name) = self.preset_name() else { return };
+            let alert = self.alert("Renombrar preset", "");
+            alert.addButtonWithTitle(ns_string!("Renombrar"));
+            alert.addButtonWithTitle(ns_string!("Cancelar"));
+            let field = NSTextField::initWithFrame(
+                NSTextField::alloc(self.mtm()),
+                NSRect::new(NSPoint::ZERO, NSSize::new(240.0, 24.0)),
+            );
+            field.setStringValue(&NSString::from_str(&name));
+            alert.setAccessoryView(Some(&field));
+            alert.window().setInitialFirstResponder(Some(&field));
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                let name = field.stringValue().to_string();
+                self.edit_library(|library| library.rename_selected(&name));
+            }
+        }
+
+        #[unsafe(method(importPreset:))]
+        fn import_preset(&self, _sender: Option<&AnyObject>) {
+            self.end_editing();
+            let dialog = NSOpenPanel::openPanel(self.mtm());
+            dialog.setMessage(Some(ns_string!(
+                "Elige un archivo .txt de AutoEQ o Equalizer APO"
+            )));
+            if dialog.runModal() != NSModalResponseOK {
+                return;
+            }
+            let Some(path) = dialog.URL().and_then(|url| url.path()) else { return };
+            let path = PathBuf::from(path.to_string());
+            self.edit_library(|library| library.import_file(&path));
+        }
+
+        #[unsafe(method(deletePreset:))]
+        fn delete_preset(&self, _sender: Option<&AnyObject>) {
+            self.end_editing();
+            let Some(name) = self.preset_name() else { return };
+            let alert = self.alert(&format!("¿Borrar «{name}»?"), "No se puede deshacer.");
+            alert.addButtonWithTitle(ns_string!("Borrar"));
+            alert.addButtonWithTitle(ns_string!("Cancelar"));
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                self.edit_library(Library::delete_selected);
+            }
+        }
+
+        #[unsafe(method(quit:))]
+        fn quit(&self, _sender: Option<&AnyObject>) {
+            self.end_editing();
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+
+        #[unsafe(method(changePreamp:))]
+        fn change_preamp(&self, sender: &NSSlider) {
+            let preamp_db = (sender.doubleValue() * 10.0).round() / 10.0;
+            // Mientras se arrastra solo suena; al soltar se guarda
+            let dragging = NSApplication::sharedApplication(self.mtm())
+                .currentEvent()
+                .is_some_and(|event| {
+                    [NSEventType::LeftMouseDown, NSEventType::LeftMouseDragged]
+                        .contains(&event.r#type())
+                });
+            self.update(|state| {
+                state.draft.preamp_db = preamp_db;
+                if dragging { Ok(()) } else { state.save() }
+            });
+        }
+
+        #[unsafe(method(addBand:))]
+        fn add_band(&self, _sender: Option<&AnyObject>) {
+            self.end_editing();
+            self.update(|state| {
+                state.add_band(1000.0, 0.0)?;
+                state.save()
+            });
+        }
+
+        #[unsafe(method(removeBand:))]
+        fn remove_band(&self, sender: &NSButton) {
+            let index = sender.tag() as usize;
+            self.end_editing();
+            self.update(|state| {
+                state.remove_band(index);
+                state.save()
+            });
+        }
+
+        #[unsafe(method(changeKind:))]
+        fn change_kind(&self, sender: &NSPopUpButton) {
+            let kind = KINDS[sender.indexOfSelectedItem().clamp(0, 2) as usize];
+            self.edit_band(sender.tag(), |band| band.kind = kind);
+        }
+
+        #[unsafe(method(changeFrequency:))]
+        fn change_frequency(&self, sender: &NSTextField) {
+            self.edit_number(sender, (10.0, 22000.0), format_frequency, |band| &mut band.frequency);
+        }
+
+        #[unsafe(method(changeGain:))]
+        fn change_gain(&self, sender: &NSTextField) {
+            self.edit_number(sender, (-30.0, 30.0), format_gain, |band| &mut band.gain_db);
+        }
+
+        #[unsafe(method(changeQ:))]
+        fn change_q(&self, sender: &NSTextField) {
+            self.edit_number(sender, (0.1, 20.0), format_q, |band| &mut band.q);
+        }
+    }
+);
+
+impl State {
+    fn add_band(&mut self, frequency: f64, gain_db: f64) -> Result<(), String> {
+        if self.draft.bands.len() == MAX_BANDS {
+            return Err(format!("El máximo es de {MAX_BANDS} bandas"));
+        }
+        self.draft.bands.push(Band {
+            kind: BandKind::Peak,
+            frequency,
+            gain_db,
+            q: 1.0,
+        });
+        self.selected_band = Some(self.draft.bands.len() - 1);
+        Ok(())
+    }
+
+    fn remove_band(&mut self, index: usize) {
+        if index < self.draft.bands.len() {
+            self.draft.bands.remove(index);
+            self.selected_band = None;
+        }
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        let selected = self.library.selected();
+        if (selected.preamp_db, &selected.bands) == (self.draft.preamp_db, &self.draft.bands) {
+            return Ok(());
+        }
+        self.library
+            .save_selected(self.draft.preamp_db, self.draft.bands.clone())
+            .map_err(|error| error.to_string())?;
+        self.draft = self.library.selected().clone();
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let active = self.router.active_output().map(|output| output.id);
+        let presets = self.library.presets();
+        Snapshot {
+            outputs: self
+                .outputs
+                .iter()
+                .map(|output| output.name.clone())
+                .collect(),
+            active_output: self
+                .outputs
+                .iter()
+                .position(|output| Some(output.id) == active),
+            presets: presets.iter().map(|preset| preset.name.clone()).collect(),
+            selected_preset: presets
+                .iter()
+                .position(|preset| preset.name == self.library.selected().name)
+                .unwrap_or(0),
+            settings: self.draft.settings(self.bypass),
+            rate: active
+                .and_then(|id| hal::sample_rate(id).ok())
+                .unwrap_or(DEFAULT_RATE),
+            selected_band: self.selected_band,
+            message: self.message.clone(),
+        }
+    }
+}
+
+impl Controller {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars::default());
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn launch(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let library = Library::load(presets::default_path())?;
+        let virtual_device =
+            hal::device_with_uid(VIRTUAL_UID)?.ok_or("El driver de eq-app no está instalado.")?;
+        self.watch_changes();
+        let draft = library.selected().clone();
+        let router = Router::new(virtual_device, draft.settings(false))?;
+        let outputs = router.outputs()?;
+        *self.ivars().state.borrow_mut() = Some(State {
+            library,
+            draft,
+            bypass: false,
+            router,
+            outputs,
+            selected_band: None,
+            message: None,
+        });
+        self.build_interface();
+        self.refresh();
+        Ok(())
+    }
+
+    fn build_interface(&self) {
+        let mtm = self.mtm();
+        let target: Retained<AnyObject> = self.retain().into();
+        let panel = Panel::new(mtm, target.clone());
+        let controller = self.retain();
+        panel
+            .curve
+            .set_handler(move |event| controller.curve_event(event));
+
+        let content = NSViewController::new(mtm);
+        content.setView(&panel.view);
+        let popover = NSPopover::new(mtm);
+        popover.setContentViewController(Some(&content));
+        popover.setContentSize(panel.view.frame().size);
+        popover.setBehavior(NSPopoverBehavior::Transient);
+
+        let status_item =
+            NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
+        if let Some(button) = status_item.button(mtm) {
+            button.setImage(symbol("slider.vertical.3", "eq-app").as_deref());
+            unsafe {
+                button.setTarget(Some(&target));
+                button.setAction(Some(sel!(togglePanel:)));
+            }
+        }
+        let interface = Interface {
+            panel,
+            popover,
+            status_item,
+        };
+        assert!(
+            self.ivars().interface.set(interface).is_ok(),
+            "la interfaz se crea una vez"
+        );
+    }
+
+    /// Los avisos de Core Audio llegan en otro hilo; aquí se agrupan y pasan al principal.
+    fn watch_changes(&self) {
+        let (sender, changes) = mpsc::channel();
+        hal::notify_changes_to(sender.clone());
+        let controller = MainThreadBound(self.retain());
+        let controller = std::sync::Arc::new(controller);
+        thread::spawn(move || {
+            while changes.recv().is_ok() {
+                // Un cambio físico genera varios avisos seguidos
+                thread::sleep(Duration::from_millis(100));
+                while changes.try_recv().is_ok() {}
+                let (controller, sender) = (controller.clone(), sender.clone());
+                DispatchQueue::main().exec_async(move || {
+                    let controller = &controller;
+                    if !controller.0.sync_outputs() {
+                        // Un dispositivo recién conectado puede no estar listo: se reintenta
+                        let _ = DispatchQueue::main().after(
+                            dispatch2::DispatchTime::try_from(Duration::from_millis(500))
+                                .unwrap_or(dispatch2::DispatchTime::NOW),
+                            move || {
+                                let _ = sender.send(());
+                            },
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    fn sync_outputs(&self) -> bool {
+        let mut ready = true;
+        self.update(|state| {
+            let result = state.router.sync();
+            ready = result.is_ok();
+            state.outputs = state.router.outputs().map_err(|error| error.to_string())?;
+            result.map_err(|error| format!("No se pudo usar la salida: {error}"))
+        });
+        ready
+    }
+
+    /// Cambia el estado, aplica el sonido y redibuja.
+    fn update(&self, change: impl FnOnce(&mut State) -> Result<(), String>) {
+        {
+            let mut guard = self.ivars().state.borrow_mut();
+            let Some(state) = guard.as_mut() else { return };
+            state.message = change(state).err();
+            let settings = state.draft.settings(state.bypass);
+            if settings != *state.router.settings() {
+                state.router.apply(settings);
+            }
+        }
+        self.refresh();
+    }
+
+    fn refresh(&self) {
+        // El préstamo termina aquí: redibujar puede disparar otras acciones
+        let snapshot = self.ivars().state.borrow().as_ref().map(State::snapshot);
+        if let (Some(snapshot), Some(interface)) = (snapshot, self.ivars().interface.get()) {
+            interface.panel.refresh(&snapshot);
+        }
+    }
+
+    fn edit_library(&self, change: impl FnOnce(&mut Library) -> presets::Result<()>) {
+        self.update(|state| {
+            change(&mut state.library).map_err(|error| error.to_string())?;
+            state.draft = state.library.selected().clone();
+            state.selected_band = None;
+            Ok(())
+        });
+    }
+
+    fn edit_band(&self, index: isize, change: impl FnOnce(&mut Band)) {
+        self.update(|state| {
+            let Some(band) = state.draft.bands.get_mut(index as usize) else {
+                return Ok(());
+            };
+            change(band);
+            state.selected_band = Some(index as usize);
+            state.save()
+        });
+    }
+
+    fn edit_number(
+        &self,
+        field: &NSTextField,
+        range: (f64, f64),
+        format: fn(f64) -> String,
+        value: fn(&mut Band) -> &mut f64,
+    ) {
+        let text = field.stringValue().to_string();
+        let number = text
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite());
+        self.edit_band(field.tag(), |band| {
+            let value = value(band);
+            // Salir del campo sin editar no debe redondear el valor original
+            if let Some(number) = number
+                && text != format(*value)
+            {
+                *value = number.clamp(range.0, range.1);
+            }
+        });
+        // Si el texto no era un número, vuelve a mostrar el valor vigente
+        self.refresh();
+    }
+
+    fn curve_event(&self, event: CurveEvent) {
+        if matches!(event, CurveEvent::Select(_) | CurveEvent::Remove(_)) {
+            self.end_editing();
+        }
+        self.update(|state| {
+            match event {
+                CurveEvent::Select(index) => state.selected_band = Some(index),
+                CurveEvent::Add { frequency, gain_db } => state.add_band(frequency, gain_db)?,
+                CurveEvent::Move {
+                    index,
+                    frequency,
+                    gain_db,
+                } => {
+                    if let Some(band) = state.draft.bands.get_mut(index) {
+                        band.frequency = frequency;
+                        band.gain_db = gain_db;
+                    }
+                }
+                CurveEvent::SetQ { index, q } => {
+                    if let Some(band) = state.draft.bands.get_mut(index) {
+                        band.q = q;
+                    }
+                }
+                CurveEvent::Remove(index) => state.remove_band(index),
+                CurveEvent::Commit => state.save()?,
+            }
+            Ok(())
+        });
+    }
+
+    /// Confirma el campo en edición antes de que cambien las filas.
+    fn end_editing(&self) {
+        if let Some(interface) = self.ivars().interface.get()
+            && let Some(window) = interface.panel.view.window()
+        {
+            window.makeFirstResponder(Some(&interface.panel.curve));
+        }
+    }
+
+    fn preset_name(&self) -> Option<String> {
+        let state = self.ivars().state.borrow();
+        state
+            .as_ref()
+            .map(|state| state.library.selected().name.clone())
+    }
+
+    fn alert(&self, title: &str, detail: &str) -> Retained<NSAlert> {
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(detail));
+        NSApplication::sharedApplication(self.mtm()).activate();
+        alert
+    }
+}
+
+/// Permite llevar el controlador a otro hilo sin usarlo en él.
+struct MainThreadBound(Retained<Controller>);
+unsafe impl Send for MainThreadBound {}
+unsafe impl Sync for MainThreadBound {}
+
+pub fn run() {
+    let mtm = MainThreadMarker::new().expect("main corre en el hilo principal");
+    let app = NSApplication::sharedApplication(mtm);
+    // Solo en la barra de menús, sin ícono en el Dock
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    app.setMainMenu(Some(&edit_menu(mtm)));
+    let controller = Controller::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+    app.run();
+}
+
+/// Invisible, pero sin él no funcionan los atajos de edición en los campos.
+fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let edit = NSMenu::new(mtm);
+    for (title, action, key) in [
+        ("Cortar", sel!(cut:), "x"),
+        ("Copiar", sel!(copy:), "c"),
+        ("Pegar", sel!(paste:), "v"),
+        ("Seleccionar todo", sel!(selectAll:), "a"),
+    ] {
+        unsafe {
+            edit.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::from_str(key),
+            )
+        };
+    }
+    let main = NSMenu::new(mtm);
+    let item = NSMenuItem::new(mtm);
+    item.setSubmenu(Some(&edit));
+    main.addItem(&item);
+    main
+}
+
+/// Dibuja el panel con datos de ejemplo, sin tocar el audio.
+#[cfg(debug_assertions)]
+pub fn save_snapshots(folder: &std::path::Path) {
+    use objc2_foundation::NSDictionary;
+
+    let mtm = MainThreadMarker::new().expect("main corre en el hilo principal");
+    let app = NSApplication::sharedApplication(mtm);
+    let band = |kind, frequency, gain_db, q| Band {
+        kind,
+        frequency,
+        gain_db,
+        q,
+    };
+    let snapshot = Snapshot {
+        outputs: vec!["MacBook Air Speakers".into(), "DAC USB".into()],
+        active_output: Some(1),
+        presets: vec!["Flat".into(), "Sennheiser HD 600".into()],
+        selected_preset: 1,
+        settings: crate::eq::Settings {
+            bypass: false,
+            preamp_db: -6.3,
+            bands: vec![
+                band(BandKind::LowShelf, 105.0, 6.5, 0.7),
+                band(BandKind::Peak, 125.0, -2.7, 0.55),
+                band(BandKind::Peak, 8445.0, 3.3, 1.61),
+                band(BandKind::Peak, 1298.0, -1.2, 2.14),
+                band(BandKind::HighShelf, 10000.0, -3.1, 0.7),
+                band(BandKind::Peak, 3158.0, -1.8, 3.67),
+            ],
+        },
+        rate: DEFAULT_RATE,
+        selected_band: Some(2),
+        message: None,
+    };
+    let empty = Snapshot {
+        presets: vec!["Flat".into()],
+        selected_preset: 0,
+        settings: Default::default(),
+        selected_band: None,
+        message: Some("Línea 2: filtro «LP» no compatible".into()),
+        ..Snapshot {
+            outputs: snapshot.outputs.clone(),
+            rate: DEFAULT_RATE,
+            ..Default::default()
+        }
+    };
+    for (name, appearance, data) in [
+        ("light", unsafe { NSAppearanceNameAqua }, &snapshot),
+        ("dark", unsafe { NSAppearanceNameDarkAqua }, &snapshot),
+        ("empty", unsafe { NSAppearanceNameAqua }, &empty),
+    ] {
+        app.setAppearance(NSAppearance::appearanceNamed(appearance).as_deref());
+        let target: Retained<AnyObject> = NSObject::new().into();
+        let panel = Panel::new(mtm, target);
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                panel.view.frame(),
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        window.setContentView(Some(&panel.view));
+        panel.refresh(data);
+        let frame = window
+            .contentView()
+            .and_then(|view| unsafe { view.superview() })
+            .expect("hay ventana");
+        frame.layoutSubtreeIfNeeded();
+        let bounds = frame.bounds();
+        let image = frame
+            .bitmapImageRepForCachingDisplayInRect(bounds)
+            .expect("hay imagen");
+        frame.cacheDisplayInRect_toBitmapImageRep(bounds, &image);
+        let png = unsafe {
+            image.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &NSDictionary::new(),
+            )
+        };
+        let path = folder.join(format!("{name}.png"));
+        std::fs::write(path, png.expect("hay PNG").to_vec()).expect("se puede escribir");
+    }
+}

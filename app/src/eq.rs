@@ -126,7 +126,6 @@ fn db_to_gain(db: f64) -> f64 {
 }
 
 /// Respuesta total en dB a una frecuencia; es la curva que dibuja la UI.
-#[cfg_attr(not(test), expect(dead_code, reason = "la usará la UI"))]
 pub fn response_db(settings: &Settings, rate: f64, frequency: f64) -> f64 {
     let program = Program::new(settings, rate);
     let w = 2.0 * PI * frequency / rate;
