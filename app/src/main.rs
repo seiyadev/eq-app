@@ -1,4 +1,5 @@
 mod app;
+mod autoeq;
 mod engine;
 mod eq;
 mod hal;

@@ -27,6 +27,7 @@ use crate::router::Router;
 use crate::system;
 use crate::ui::curve::CurveEvent;
 use crate::ui::panel::{KINDS, Panel, Snapshot, format_frequency, format_gain, format_q};
+use crate::ui::search::SearchWindow;
 
 const DEFAULT_RATE: f64 = 48000.0;
 
@@ -52,6 +53,7 @@ struct Interface {
 struct Ivars {
     state: RefCell<Option<State>>,
     interface: OnceCell<Interface>,
+    search: OnceCell<Retained<SearchWindow>>,
 }
 
 define_class!(
@@ -157,6 +159,18 @@ define_class!(
                 let name = field.stringValue().to_string();
                 self.edit_library(|library| library.rename_selected(&name));
             }
+        }
+
+        #[unsafe(method(searchPresets:))]
+        fn search_presets(&self, _sender: Option<&AnyObject>) {
+            self.end_editing();
+            let window = self.ivars().search.get_or_init(|| {
+                let controller = self.retain();
+                let add = move |name: &str, profile: &str| controller.add_preset(name, profile);
+                SearchWindow::new(self.mtm(), Box::new(add))
+            });
+            NSApplication::sharedApplication(self.mtm()).activate();
+            window.open();
         }
 
         #[unsafe(method(importPreset:))]
@@ -518,6 +532,19 @@ impl Controller {
         });
     }
 
+    /// Agrega un perfil de AutoEQ, lo pone en uso y devuelve su nombre final.
+    fn add_preset(&self, name: &str, profile: &str) -> Result<String, String> {
+        self.end_editing();
+        let mut result = Ok(());
+        self.edit_library(|library| {
+            let imported = library.import(name, profile);
+            // El error se muestra en la ventana de búsqueda, no en el panel
+            result = imported.map_err(|error| error.to_string());
+            Ok(())
+        });
+        result.map(|()| self.preset_name().unwrap_or_default())
+    }
+
     fn edit_band(&self, index: isize, change: impl FnOnce(&mut Band)) {
         self.update(|state| {
             let Some(band) = state.draft.bands.get_mut(index as usize) else {
@@ -664,8 +691,6 @@ fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 /// Dibuja el panel con datos de ejemplo, sin tocar el audio.
 #[cfg(debug_assertions)]
 pub fn save_snapshots(folder: &std::path::Path) {
-    use objc2_foundation::NSDictionary;
-
     let mtm = MainThreadMarker::new().expect("main corre en el hilo principal");
     let app = NSApplication::sharedApplication(mtm);
     let band = |kind, frequency, gain_db, q| Band {
@@ -727,23 +752,31 @@ pub fn save_snapshots(folder: &std::path::Path) {
         };
         window.setContentView(Some(&panel.view));
         panel.refresh(data);
-        let frame = window
-            .contentView()
-            .and_then(|view| unsafe { view.superview() })
-            .expect("hay ventana");
-        frame.layoutSubtreeIfNeeded();
-        let bounds = frame.bounds();
-        let image = frame
-            .bitmapImageRepForCachingDisplayInRect(bounds)
-            .expect("hay imagen");
-        frame.cacheDisplayInRect_toBitmapImageRep(bounds, &image);
-        let png = unsafe {
-            image.representationUsingType_properties(
-                NSBitmapImageFileType::PNG,
-                &NSDictionary::new(),
-            )
-        };
-        let path = folder.join(format!("{name}.png"));
-        std::fs::write(path, png.expect("hay PNG").to_vec()).expect("se puede escribir");
+        save_png(&window, &folder.join(format!("{name}.png")));
     }
+    let search = SearchWindow::new(mtm, Box::new(|_, _| Ok(String::new())));
+    search.set_entries(crate::autoeq::fetch_index().expect("hay internet"));
+    let window = search.view().window().expect("hay ventana");
+    save_png(&window, &folder.join("search.png"));
+}
+
+#[cfg(debug_assertions)]
+fn save_png(window: &NSWindow, path: &std::path::Path) {
+    let frame = window
+        .contentView()
+        .and_then(|view| unsafe { view.superview() })
+        .expect("hay ventana");
+    frame.layoutSubtreeIfNeeded();
+    let bounds = frame.bounds();
+    let image = frame
+        .bitmapImageRepForCachingDisplayInRect(bounds)
+        .expect("hay imagen");
+    frame.cacheDisplayInRect_toBitmapImageRep(bounds, &image);
+    let png = unsafe {
+        image.representationUsingType_properties(
+            NSBitmapImageFileType::PNG,
+            &objc2_foundation::NSDictionary::new(),
+        )
+    };
+    std::fs::write(path, png.expect("hay PNG").to_vec()).expect("se puede escribir");
 }

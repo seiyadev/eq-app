@@ -359,6 +359,7 @@ fn actions_menu(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSPopUpBu
     let items = [
         (text().duplicate, sel!(duplicatePreset:)),
         (text().rename_menu, sel!(renamePreset:)),
+        (text().search_menu, sel!(searchPresets:)),
         (text().import_menu, sel!(importPreset:)),
         (text().delete_menu, sel!(deletePreset:)),
         (text().open_at_login, sel!(toggleOpenAtLogin:)),
@@ -408,7 +409,7 @@ fn symbol_button(
     button
 }
 
-fn label(mtm: MainThreadMarker, text: &str, frame: NSRect) -> Retained<NSTextField> {
+pub fn label(mtm: MainThreadMarker, text: &str, frame: NSRect) -> Retained<NSTextField> {
     let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     label.setFrame(frame);
     label
@@ -450,6 +451,6 @@ pub fn format_q(value: f64) -> String {
     format!("{value:.2}")
 }
 
-fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+pub fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
 }

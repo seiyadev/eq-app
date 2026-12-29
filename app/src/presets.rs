@@ -174,7 +174,7 @@ impl Library {
         })
     }
 
-    fn import(&mut self, name: &str, text: &str) -> Result<()> {
+    pub fn import(&mut self, name: &str, text: &str) -> Result<()> {
         let name = name.trim();
         if name.is_empty() {
             return Err(Error::EmptyName);
@@ -246,7 +246,7 @@ impl Library {
 
 /// Lee `Preamp: -6 dB` y `Filter 1: ON PK Fc 105 Hz Gain 6.5 dB Q 0.70`.
 /// Rechaza lo que no entiende: ignorarlo cambiaría el sonido sin avisar.
-fn parse_apo(source: &str) -> Result<(f64, Vec<Band>)> {
+pub fn parse_apo(source: &str) -> Result<(f64, Vec<Band>)> {
     let mut preamp = 0.0;
     let mut bands = Vec::new();
     for (index, line) in source.trim_start_matches('\u{feff}').lines().enumerate() {

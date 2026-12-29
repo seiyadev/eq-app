@@ -39,7 +39,7 @@ Adaptados de [andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpa
 El nombre visible es **eqApp**; paquete, archivos e identificador (`dev.seiyadev.eq-app`) usan `eq-app`.
 
 - `driver/`: AudioServerPlugIn. Publica la salida virtual "eqApp", solo visible mientras la app vive. No procesa audio.
-- `app/`: captura la salida virtual con un process tap (sin micrófono), aplica el EQ y reproduce en el dispositivo real. Contiene UI y presets.
+- `app/`: captura la salida virtual con un process tap (sin micrófono), aplica el EQ y reproduce en el dispositivo real. Contiene UI, presets y el buscador de perfiles de AutoEQ (`autoeq.rs`).
 - `app/bundle/*.lproj`: textos que macOS muestra en nombre de la app (permiso de audio).
 - `assets/`: logo original y sus versiones en vector; de ahí salen los íconos y el fondo del `.dmg`.
 - `scripts/`: compilar, instalar y desinstalar.
