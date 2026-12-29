@@ -34,10 +34,19 @@ impl Engine {
         virtual_device: DeviceId,
         output: DeviceId,
         rate: f64,
+        process: impl FnMut(&mut [f32]) + Send + 'static,
+    ) -> Result<Self> {
+        Self::with_tap(Tap::new()?, virtual_device, output, rate, process)
+    }
+
+    fn with_tap(
+        tap: Tap,
+        virtual_device: DeviceId,
+        output: DeviceId,
+        rate: f64,
         mut process: impl FnMut(&mut [f32]) + Send + 'static,
     ) -> Result<Self> {
         match_sample_rate(virtual_device, rate)?;
-        let tap = Tap::new()?;
         let aggregate = Aggregate::new(&hal::uid(output)?, &tap)?;
         let mut block = vec![0.0; MAX_FRAMES * CHANNELS];
         let io = IoProc::start(aggregate.0, move |inputs, outputs| {
@@ -108,10 +117,14 @@ impl Tap {
                 0,
             )
         };
+        Self::create(&description)
+    }
+
+    fn create(description: &CATapDescription) -> Result<Self> {
         unsafe { description.setPrivate(true) };
         let uid = unsafe { description.UUID() }.UUIDString().to_string();
         let mut id = 0;
-        check(unsafe { AudioHardwareCreateProcessTap(Some(&description), &mut id) })?;
+        check(unsafe { AudioHardwareCreateProcessTap(Some(description), &mut id) })?;
         Ok(Self { id, uid })
     }
 }
@@ -223,6 +236,8 @@ fn dictionary(
 mod tests {
     use std::sync::atomic::AtomicU64;
 
+    use objc2_foundation::NSNumber;
+
     use super::*;
 
     /// Predice cada muestra de un tono puro; un salto o hueco rompe la predicción.
@@ -281,6 +296,35 @@ mod tests {
         assert_eq!(quad, [0.5, 0.25, 0.0, 0.0, -0.5, -0.25, 0.0, 0.0]);
     }
 
+    /// Solo este proceso: una alerta de macOS sumada al tono parecería un clic.
+    fn own_tap() -> Tap {
+        let (pid, mut process, mut size) = (std::process::id(), 0u32, 4);
+        check(unsafe {
+            AudioObjectGetPropertyData(
+                kAudioObjectSystemObject as u32,
+                NonNull::from(&AudioObjectPropertyAddress {
+                    mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain,
+                }),
+                4,
+                (&raw const pid).cast(),
+                NonNull::from(&mut size),
+                NonNull::from(&mut process).cast(),
+            )
+        })
+        .unwrap();
+        let description = unsafe {
+            CATapDescription::initWithProcesses_andDeviceUID_withStream(
+                CATapDescription::alloc(),
+                &NSArray::from_retained_slice(&[NSNumber::new_u32(process)]),
+                &NSString::from_str(VIRTUAL_UID),
+                0,
+            )
+        };
+        Tap::create(&description).unwrap()
+    }
+
     /// Usa el driver y la salida actual, en silencio.
     /// `EQ_APP_SECONDS=600 cargo test --release -- --ignored --nocapture`
     #[test]
@@ -299,14 +343,19 @@ mod tests {
         let (mut report, mut clicks_seen) = rtrb::RingBuffer::new(4096);
         let mut detector = ClickDetector::new(997.0, rate);
         let settle = rate as u64 * 2;
-        let engine = Engine::start(virtual_device, output, rate, move |block| {
+        let mut last_click = 0;
+        let engine = Engine::with_tap(own_tap(), virtual_device, output, rate, move |block| {
             let [frames, clicks, audible] = &*shared;
             for frame in block.as_chunks::<CHANNELS>().0 {
                 let click = detector.is_click(frame[0] as f64);
                 let index = frames.fetch_add(1, Relaxed);
                 if index > settle {
-                    if click {
+                    // Un mismo corte produce varios saltos seguidos: se anota uno
+                    if click && index > last_click + rate as u64 / 10 {
                         let _ = report.push((index, detector.error));
+                    }
+                    if click {
+                        last_click = index;
                     }
                     clicks.fetch_add(click as u64, Relaxed);
                     audible.fetch_add((frame[0].abs() > 1e-3) as u64, Relaxed);
@@ -339,7 +388,7 @@ mod tests {
         );
         println!("{rate} Hz, {frames} frames, {clicks} clics, {audible} con señal");
         while let Ok((index, error)) = clicks_seen.pop() {
-            println!("  clic en {:.4} s, salto {error:.5}", index as f64 / rate);
+            println!("  evento en {:.4} s, salto {error:.5}", index as f64 / rate);
         }
         assert!(
             audible > (seconds - 4) * rate as u64 * 8 / 10,
