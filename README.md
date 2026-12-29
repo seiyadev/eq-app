@@ -15,6 +15,8 @@ I wanted to EQ my headphones through a USB DAC without running a full audio suit
 
 It can also search the [AutoEQ](https://github.com/jaakkopasanen/AutoEq) database, about 8,800 headphone measurements, and load a profile as a preset. AutoEQ and Equalizer APO `.txt` files work too, as long as they only use those three filter types.
 
+The gray area behind the curve is a live spectrum of the audio after EQ. Below it, the panel lists the apps that are playing.
+
 The interface is in English and Spanish.
 
 ## Install
@@ -46,6 +48,8 @@ macOS has no hook for modifying system audio, so eqApp installs a virtual output
 **Filters.** RBJ cookbook biquads in transposed direct form II, computed in 64-bit float. Swapping coefficients on a running filter clicks, so each change builds a second filter bank and crossfades to it over 30 ms.
 
 **Audio thread.** No allocation, locks or I/O. The UI computes the coefficients and passes them over a lock-free queue.
+
+**Spectrum.** The audio thread copies its output into a second queue. While the panel is open, the UI runs an FFT on it 30 times a second. Apps that bypass the system mixer, such as TIDAL in exclusive mode, aren't equalized and don't show up here.
 
 **Volume.** eqApp doesn't have its own volume stage. The volume keys control the real device, or do nothing if the device has no software volume.
 
