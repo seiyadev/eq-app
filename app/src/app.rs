@@ -781,6 +781,15 @@ pub fn save_snapshots(folder: &std::path::Path) {
             ..Default::default()
         }
     };
+    let safari =
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns("com.apple.Safari"));
+    let processes: Vec<i32> = safari.iter().map(|app| app.processIdentifier()).collect();
+    let example_apps = system::apps(&processes);
+    // macOS carga los íconos en segundo plano, a partir del primer uso
+    for icon in example_apps.iter().filter_map(|app| app.icon.as_ref()) {
+        icon.TIFFRepresentation();
+    }
+    thread::sleep(Duration::from_secs(1));
     for (name, appearance, data) in [
         ("light", unsafe { NSAppearanceNameAqua }, &snapshot),
         ("dark", unsafe { NSAppearanceNameDarkAqua }, &snapshot),
@@ -809,7 +818,7 @@ pub fn save_snapshots(folder: &std::path::Path) {
             panel
                 .curve
                 .set_spectrum(&std::array::from_fn::<_, POINTS, _>(level));
-            playing = system::apps(&[std::process::id() as i32]);
+            playing = example_apps.clone();
         }
         panel.set_playing(playing);
         save_png(&window, &folder.join(format!("{name}.png")));
