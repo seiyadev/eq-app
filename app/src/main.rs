@@ -6,6 +6,7 @@ mod hal;
 mod i18n;
 mod presets;
 mod router;
+mod spectrum;
 mod system;
 mod ui;
 

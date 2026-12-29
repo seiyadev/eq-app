@@ -1,6 +1,6 @@
 //! Une la interfaz con el audio y los presets.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
@@ -15,8 +15,8 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::{
-    NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize,
-    NSString,
+    NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSRunLoop,
+    NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 
 use crate::eq::{Band, BandKind, MAX_BANDS};
@@ -24,12 +24,14 @@ use crate::hal::{self, Output};
 use crate::i18n::{ns, text};
 use crate::presets::{self, Library, Preset};
 use crate::router::Router;
+use crate::spectrum::POINTS;
 use crate::system;
 use crate::ui::curve::CurveEvent;
 use crate::ui::panel::{KINDS, Panel, Snapshot, format_frequency, format_gain, format_q};
 use crate::ui::search::SearchWindow;
 
 const DEFAULT_RATE: f64 = 48000.0;
+const FRAMES_PER_SECOND: u32 = 30;
 
 struct State {
     library: Library,
@@ -54,6 +56,8 @@ struct Ivars {
     state: RefCell<Option<State>>,
     interface: OnceCell<Interface>,
     search: OnceCell<Retained<SearchWindow>>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    ticks: Cell<u32>,
 }
 
 define_class!(
@@ -95,6 +99,7 @@ define_class!(
                 interface.popover.close();
             } else if let Some(button) = interface.status_item.button(self.mtm()) {
                 self.refresh();
+                self.start_meter();
                 // Sin activar la app, los campos no reciben el teclado
                 NSApplication::sharedApplication(self.mtm()).activate();
                 interface.popover.showRelativeToRect_ofView_preferredEdge(
@@ -102,6 +107,28 @@ define_class!(
                     &button,
                     NSRectEdge::MinY,
                 );
+            }
+        }
+
+        #[unsafe(method(updateMeter:))]
+        fn update_meter(&self, timer: &NSTimer) {
+            let Some(interface) = self.ivars().interface.get() else { return };
+            if !interface.popover.isShown() {
+                timer.invalidate();
+                self.ivars().timer.take();
+                return;
+            }
+            let Ok(mut state) = self.ivars().state.try_borrow_mut() else { return };
+            let Some(state) = state.as_mut() else { return };
+            let levels = state.router.spectrum().unwrap_or([0.0; POINTS]);
+            interface.panel.curve.set_spectrum(&levels);
+            let tick = self.ivars().ticks.get();
+            self.ivars().ticks.set((tick + 1) % FRAMES_PER_SECOND);
+            if tick == 0 {
+                // Una app en pausa puede seguir conectada: sin sonido no se muestra
+                let silent = levels.iter().all(|level| *level == 0.0);
+                let processes = if silent { Vec::new() } else { state.router.playing_processes() };
+                interface.panel.set_playing(system::apps(&processes));
             }
         }
 
@@ -443,6 +470,27 @@ impl Controller {
         );
     }
 
+    /// Solo trabaja con el panel abierto; `updateMeter:` lo detiene al cerrarse.
+    fn start_meter(&self) {
+        let mut timer = self.ivars().timer.borrow_mut();
+        if timer.is_some() {
+            return;
+        }
+        self.ivars().ticks.set(0);
+        let new = unsafe {
+            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                1.0 / FRAMES_PER_SECOND as f64,
+                self,
+                sel!(updateMeter:),
+                None,
+                true,
+            )
+        };
+        // En los modos comunes sigue activo mientras se arrastra un control
+        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&new, NSRunLoopCommonModes) };
+        *timer = Some(new);
+    }
+
     fn show_quit_menu(&self, status_item: &NSStatusItem) {
         let mtm = self.mtm();
         let menu = NSMenu::new(mtm);
@@ -752,6 +800,18 @@ pub fn save_snapshots(folder: &std::path::Path) {
         };
         window.setContentView(Some(&panel.view));
         panel.refresh(data);
+        let mut playing = Vec::new();
+        if data.selected_band.is_some() {
+            let level = |i: usize| {
+                let x = i as f64 / POINTS as f64;
+                0.62 - 0.35 * x + 0.05 * (i as f64 * 1.7).sin() + 0.04 * (i as f64 * 0.6).cos()
+            };
+            panel
+                .curve
+                .set_spectrum(&std::array::from_fn::<_, POINTS, _>(level));
+            playing = system::apps(&[std::process::id() as i32]);
+        }
+        panel.set_playing(playing);
         save_png(&window, &folder.join(format!("{name}.png")));
     }
     let search = SearchWindow::new(mtm, Box::new(|_, _| Ok(String::new())));

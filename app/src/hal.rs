@@ -183,6 +183,33 @@ fn output(id: DeviceId) -> Result<Option<Output>> {
     }))
 }
 
+/// Procesos que están enviando audio a `device`.
+pub fn processes_playing_on(device: DeviceId) -> Result<Vec<i32>> {
+    let processes: Vec<AudioObjectID> = unsafe {
+        get_list(
+            kAudioObjectSystemObject as u32,
+            address(kAudioHardwarePropertyProcessObjectList),
+        )?
+    };
+    let playing = |process: AudioObjectID| -> Result<Option<i32>> {
+        let running: u32 = unsafe { get(process, kAudioProcessPropertyIsRunningOutput, None)? };
+        if running == 0 {
+            return Ok(None);
+        }
+        let devices: Vec<DeviceId> =
+            unsafe { get_list(process, output_address(kAudioProcessPropertyDevices))? };
+        if !devices.contains(&device) {
+            return Ok(None);
+        }
+        unsafe { get(process, kAudioProcessPropertyPID, None) }.map(Some)
+    };
+    // Un proceso puede terminar mientras se consulta: se omite
+    Ok(processes
+        .into_iter()
+        .filter_map(|process| playing(process).ok().flatten())
+        .collect())
+}
+
 static CHANGES: OnceLock<Sender<()>> = OnceLock::new();
 
 /// Canal que recibirá un aviso por cada cambio que observe un [`Listener`].

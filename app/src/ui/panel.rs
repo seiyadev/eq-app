@@ -11,8 +11,9 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 use super::curve::{CurveModel, CurveView};
 use crate::eq::{Band, BandKind, Settings};
 use crate::i18n::{ns, text};
+use crate::system::App;
 
-pub const SIZE: NSSize = NSSize::new(440.0, 568.0);
+pub const SIZE: NSSize = NSSize::new(440.0, 592.0);
 const MARGIN: f64 = 16.0;
 const INNER: f64 = SIZE.width - MARGIN * 2.0;
 const ROW: f64 = 32.0;
@@ -92,6 +93,8 @@ pub struct Panel {
     empty: Retained<NSTextField>,
     message: Retained<NSTextField>,
     login: Option<Retained<NSMenuItem>>,
+    playing: Retained<NSView>,
+    apps: RefCell<Option<Vec<App>>>,
     rows: RefCell<Vec<BandRow>>,
 }
 
@@ -136,13 +139,16 @@ impl Panel {
         curve.setToolTip(Some(&ns(text().curve_help)));
         view.addSubview(&curve);
 
-        let presets = popup(rect(MARGIN, 254.0, INNER - 60.0, 26.0), sel!(selectPreset:));
+        let playing = NSView::initWithFrame(NSView::alloc(mtm), rect(MARGIN, 249.0, INNER, 18.0));
+        view.addSubview(&playing);
+
+        let presets = popup(rect(MARGIN, 278.0, INNER - 60.0, 26.0), sel!(selectPreset:));
         presets.setAccessibilityLabel(Some(ns_string!("Preset")));
         let actions = actions_menu(mtm, &target);
         let login = actions.itemWithTitle(&ns(text().open_at_login));
         view.addSubview(&actions);
 
-        view.addSubview(&label(mtm, "Preamp", rect(MARGIN, 294.0, 56.0, 18.0)));
+        view.addSubview(&label(mtm, "Preamp", rect(MARGIN, 318.0, 56.0, 18.0)));
         let preamp = unsafe {
             NSSlider::sliderWithValue_minValue_maxValue_target_action(
                 0.0,
@@ -153,23 +159,23 @@ impl Panel {
                 mtm,
             )
         };
-        preamp.setFrame(rect(MARGIN + 62.0, 290.0, INNER - 62.0 - 70.0, 26.0));
+        preamp.setFrame(rect(MARGIN + 62.0, 314.0, INNER - 62.0 - 70.0, 26.0));
         preamp.setAccessibilityLabel(Some(ns_string!("Preamp")));
         view.addSubview(&preamp);
-        let preamp_value = label(mtm, "", rect(SIZE.width - MARGIN - 64.0, 294.0, 64.0, 18.0));
+        let preamp_value = label(mtm, "", rect(SIZE.width - MARGIN - 64.0, 318.0, 64.0, 18.0));
         preamp_value.setAlignment(NSTextAlignment::Right);
         view.addSubview(&preamp_value);
 
-        let title = label(mtm, text().bands, rect(MARGIN, 330.0, 200.0, 18.0));
+        let title = label(mtm, text().bands, rect(MARGIN, 354.0, 200.0, 18.0));
         title.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
         view.addSubview(&title);
         let add = symbol_button(mtm, "plus", text().add_band, &target, sel!(addBand:));
-        add.setFrame(rect(SIZE.width - MARGIN - 32.0, 325.0, 32.0, 28.0));
+        add.setFrame(rect(SIZE.width - MARGIN - 32.0, 349.0, 32.0, 28.0));
         view.addSubview(&add);
 
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            rect(MARGIN, 358.0, INNER, ROW * 5.5),
+            rect(MARGIN, 382.0, INNER, ROW * 5.5),
         );
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
@@ -178,12 +184,12 @@ impl Panel {
         let bands = RowsView::new(mtm, rect(0.0, 0.0, INNER, 0.0));
         scroll.setDocumentView(Some(&bands));
         view.addSubview(&scroll);
-        let empty = label(mtm, text().no_bands, rect(MARGIN, 432.0, INNER, 18.0));
+        let empty = label(mtm, text().no_bands, rect(MARGIN, 456.0, INNER, 18.0));
         empty.setAlignment(NSTextAlignment::Center);
         empty.setTextColor(Some(&NSColor::secondaryLabelColor()));
         view.addSubview(&empty);
 
-        let message = label(mtm, "", rect(MARGIN, 542.0, INNER, 16.0));
+        let message = label(mtm, "", rect(MARGIN, 566.0, INNER, 16.0));
         message.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         message.setTextColor(Some(&NSColor::systemRedColor()));
         message.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -203,6 +209,8 @@ impl Panel {
             empty,
             message,
             login,
+            playing,
+            apps: RefCell::default(),
             rows: RefCell::default(),
         }
     }
@@ -238,6 +246,45 @@ impl Panel {
         let message = snapshot.message.as_deref().unwrap_or_default();
         set_text(&self.message, message);
         self.message.setToolTip(Some(&NSString::from_str(message)));
+    }
+
+    /// Muestra las apps que suenan; si no caben todas, indica cuántas faltan.
+    pub fn set_playing(&self, apps: Vec<App>) {
+        if self.apps.borrow().as_ref() == Some(&apps) {
+            return;
+        }
+        for view in self.playing.subviews().iter() {
+            view.removeFromSuperview();
+        }
+        let mut x = 0.0;
+        let add_text = |text: &str, x: &mut f64| {
+            let field = label(self.mtm, text, rect(*x, 0.0, 0.0, 18.0));
+            field.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            field.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+            field.sizeToFit();
+            *x += field.frame().size.width;
+            self.playing.addSubview(&field);
+        };
+        if apps.is_empty() {
+            add_text(text().nothing_playing, &mut x);
+        } else {
+            add_text(text().playing, &mut x);
+        }
+        for (index, app) in apps.iter().enumerate() {
+            if x > INNER - 130.0 {
+                add_text(&format!("+{}", apps.len() - index), &mut x);
+                break;
+            }
+            if let Some(icon) = &app.icon {
+                let image = NSImageView::imageViewWithImage(icon, self.mtm);
+                image.setFrame(rect(x + 4.0, 0.0, 16.0, 16.0));
+                self.playing.addSubview(&image);
+                x += 21.0;
+            }
+            add_text(&app.name, &mut x);
+            x += 4.0;
+        }
+        self.apps.replace(Some(apps));
     }
 
     fn refresh_bands(&self, bands: &[Band], selected: Option<usize>) {
@@ -347,7 +394,7 @@ impl Panel {
 fn actions_menu(mtm: MainThreadMarker, target: &AnyObject) -> Retained<NSPopUpButton> {
     let menu = NSPopUpButton::initWithFrame_pullsDown(
         NSPopUpButton::alloc(mtm),
-        rect(SIZE.width - MARGIN - 52.0, 254.0, 52.0, 26.0),
+        rect(SIZE.width - MARGIN - 52.0, 278.0, 52.0, 26.0),
         true,
     );
     menu.setAccessibilityLabel(Some(&ns(text().actions)));

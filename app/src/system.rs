@@ -1,11 +1,14 @@
 //! Lo que la app necesita del sistema: driver e inicio de sesión.
 
+use std::ffi::{CStr, c_char, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use objc2::rc::Retained;
+use objc2_app_kit::{NSImage, NSRunningApplication};
 use objc2_foundation::NSBundle;
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
@@ -80,6 +83,53 @@ pub fn wait_for_virtual_device(timeout: Duration) -> Option<DeviceId> {
             return None;
         }
         thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct App {
+    pid: i32,
+    pub name: String,
+    pub icon: Option<Retained<NSImage>>,
+}
+
+/// Apps a las que pertenecen estos procesos, sin repetir.
+pub fn apps(processes: &[i32]) -> Vec<App> {
+    let mut apps: Vec<App> = Vec::new();
+    for &process in processes {
+        let pid = responsible_process(process);
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+        if let Some(app) = app
+            && let Some(name) = app.localizedName()
+            && !apps.iter().any(|known| known.pid == pid)
+        {
+            apps.push(App {
+                pid,
+                name: name.to_string(),
+                icon: app.icon(),
+            });
+        }
+    }
+    apps.sort_by_key(|app| app.name.to_lowercase());
+    apps
+}
+
+/// Los navegadores suenan desde un proceso auxiliar; macOS sabe qué app lo abrió.
+/// La función no es pública: se busca al vuelo por si un día desaparece.
+fn responsible_process(pid: i32) -> i32 {
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    const DEFAULT: *mut c_void = -2isize as *mut c_void;
+    const NAME: &CStr = c"responsibility_get_pid_responsible_for_pid";
+    let function = unsafe { dlsym(DEFAULT, NAME.as_ptr()) };
+    if function.is_null() {
+        return pid;
+    }
+    let function: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(function) };
+    match function(pid) {
+        owner if owner > 0 => owner,
+        _ => pid,
     }
 }
 

@@ -3,6 +3,7 @@
 use crate::engine::{self, Engine, VIRTUAL_UID, match_sample_rate};
 use crate::eq::{self, Controller, Settings};
 use crate::hal::{self, DeviceId, Listener, Output, Result, Volume};
+use crate::spectrum::{self, Analyzer, POINTS};
 
 pub struct Router {
     virtual_device: DeviceId,
@@ -17,6 +18,7 @@ struct Active {
     output: Output,
     rate: f64,
     controller: Controller,
+    analyzer: Analyzer,
     _engine: Engine,
     /// Último volumen visto en la salida virtual y en la real.
     volumes: Option<(Volume, Volume)>,
@@ -66,6 +68,15 @@ impl Router {
 
     pub fn active_output(&self) -> Option<&Output> {
         self.active.as_ref().map(|active| &active.output)
+    }
+
+    /// Espectro del audio ya ecualizado; `None` si no hay salida.
+    pub fn spectrum(&mut self) -> Option<[f64; POINTS]> {
+        self.active.as_mut().map(|active| active.analyzer.update())
+    }
+
+    pub fn playing_processes(&self) -> Vec<i32> {
+        hal::processes_playing_on(self.virtual_device).unwrap_or_default()
     }
 
     pub fn settings(&self) -> &Settings {
@@ -135,13 +146,16 @@ impl Router {
             None => None,
         };
         let (controller, mut processor) = eq::create(&self.settings, rate);
+        let (mut probe, analyzer) = spectrum::create(rate);
         let engine = Engine::start(self.virtual_device, output.id, rate, move |block| {
-            processor.process(block)
+            processor.process(block);
+            probe.listen(block);
         })?;
         self.active = Some(Active {
             output,
             rate,
             controller,
+            analyzer,
             _engine: engine,
             volumes,
             _listeners: listeners,

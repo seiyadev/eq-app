@@ -14,8 +14,8 @@ use objc2_foundation::{NSCopying, NSDictionary, NSPoint, NSRect, NSSize, NSStrin
 
 use crate::eq::{Settings, response_db};
 
-const MIN_FREQUENCY: f64 = 20.0;
-const MAX_FREQUENCY: f64 = 20000.0;
+pub const MIN_FREQUENCY: f64 = 20.0;
+pub const MAX_FREQUENCY: f64 = 20000.0;
 const RANGE_DB: f64 = 18.0;
 const POINT_RADIUS: f64 = 6.0;
 const HIT_RADIUS: f64 = 12.0;
@@ -55,6 +55,8 @@ pub struct Ivars {
     model: RefCell<CurveModel>,
     handler: RefCell<Option<Handler>>,
     dragged: Cell<Option<usize>>,
+    /// Niveles de 0 a 1 repartidos a lo ancho.
+    spectrum: RefCell<Vec<f64>>,
 }
 
 define_class!(
@@ -160,6 +162,15 @@ impl CurveView {
         self.setNeedsDisplay(true);
     }
 
+    pub fn set_spectrum(&self, levels: &[f64]) {
+        let mut spectrum = self.ivars().spectrum.borrow_mut();
+        // En silencio no hay nada que redibujar
+        if *spectrum != levels {
+            *spectrum = levels.to_vec();
+            self.setNeedsDisplay(true);
+        }
+    }
+
     fn send(&self, event: CurveEvent) {
         // Se suelta el préstamo antes de llamar: el handler vuelve a entrar en la vista
         let handler = self.ivars().handler.borrow().clone();
@@ -199,6 +210,7 @@ impl CurveView {
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 12.0, 12.0);
         background.fill();
         background.addClip();
+        draw_spectrum(size, &self.ivars().spectrum.borrow());
         draw_grid(size);
 
         let accent = if model.settings.bypass {
@@ -259,6 +271,23 @@ impl CurveView {
             dot.stroke();
         }
     }
+}
+
+/// Comparte el eje de frecuencias con la curva; la altura es el nivel, de -80 a 0 dB.
+fn draw_spectrum(size: NSSize, levels: &[f64]) {
+    let step = size.width / levels.len().max(1) as f64;
+    let path = NSBezierPath::bezierPath();
+    path.moveToPoint(NSPoint::ZERO);
+    for (index, level) in levels.iter().enumerate() {
+        let x = (index as f64 + 0.5) * step;
+        path.lineToPoint(NSPoint::new(x, level * size.height));
+    }
+    path.lineToPoint(NSPoint::new(size.width, 0.0));
+    path.closePath();
+    NSColor::secondaryLabelColor()
+        .colorWithAlphaComponent(0.14)
+        .setFill();
+    path.fill();
 }
 
 fn draw_grid(size: NSSize) {
