@@ -6,6 +6,8 @@
 	<string>es</string>
 	<key>CFBundleExecutable</key>
 	<string>eq-app</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.seiyadev.eq-app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -18,11 +20,13 @@
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>LSHasLocalizedDisplayName</key>
+	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>eq-app lee el audio que suena en tu Mac para ecualizarlo. No lo graba ni usa el micrófono.</string>
+	<string>eqApp lee el audio que suena en tu Mac para ecualizarlo. No lo graba ni usa el micrófono.</string>
 </dict>
 </plist>

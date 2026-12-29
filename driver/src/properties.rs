@@ -20,7 +20,7 @@ pub const MUTE: AudioObjectID = 5;
 pub const DEVICE_UID: &str = "dev.seiyadev.eq-app.device";
 /// Propiedad propia: el proceso que la escribe se declara dueño de la salida.
 pub const OWNER: AudioObjectPropertySelector = u32::from_be_bytes(*b"eqow");
-const NAME: &str = "eq-app";
+const NAME: &str = "eqApp";
 const MANUFACTURER: &str = "seiyadev";
 
 pub enum Value {

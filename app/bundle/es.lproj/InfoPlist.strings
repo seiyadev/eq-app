@@ -1,1 +1,3 @@
-"NSAudioCaptureUsageDescription" = "eq-app lee el audio que suena en tu Mac para ecualizarlo. No lo graba ni usa el micrófono.";
+"CFBundleDisplayName" = "eqApp";
+"CFBundleName" = "eqApp";
+"NSAudioCaptureUsageDescription" = "eqApp lee el audio que suena en tu Mac para ecualizarlo. No lo graba ni usa el micrófono.";

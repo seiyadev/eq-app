@@ -36,9 +36,12 @@ Adaptados de [andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpa
 
 ## Arquitectura
 
-- `driver/`: AudioServerPlugIn. Publica la salida virtual "eq-app", solo visible mientras la app vive. No procesa audio.
+El nombre visible es **eqApp**; paquete, archivos e identificador (`dev.seiyadev.eq-app`) usan `eq-app`.
+
+- `driver/`: AudioServerPlugIn. Publica la salida virtual "eqApp", solo visible mientras la app vive. No procesa audio.
 - `app/`: captura la salida virtual con un process tap (sin micrófono), aplica el EQ y reproduce en el dispositivo real. Contiene UI y presets.
 - `app/bundle/*.lproj`: textos que macOS muestra en nombre de la app (permiso de audio).
+- `assets/`: logo original y sus versiones en vector; de ahí salen los íconos y el fondo del `.dmg`.
 - `scripts/`: compilar, instalar y desinstalar.
 
 ## Reglas de audio en tiempo real
@@ -56,6 +59,7 @@ El driver no puede llamar a la API cliente de Core Audio (`AudioObjectGetPropert
 cargo test                        # tests
 cargo clippy --all-targets        # lints
 scripts/build-dmg.sh              # arma target/bundle/eq-app.dmg con app y driver
+scripts/build-icons.sh            # genera los íconos desde assets/
 scripts/build-driver.sh           # arma target/bundle/eq-app.driver
 scripts/check-driver.sh           # lo prueba sin instalarlo
 scripts/install-driver.sh         # instala el driver (pide contraseña)

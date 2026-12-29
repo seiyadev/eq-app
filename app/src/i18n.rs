@@ -93,7 +93,7 @@ static SPANISH: Text = Text {
     delete_menu: "Borrar…",
     open_at_login: "Abrir al iniciar sesión",
     uninstall_menu: "Desinstalar driver…",
-    quit_app: "Salir de eq-app",
+    quit_app: "Salir de eqApp",
 
     cancel: "Cancelar",
     rename: "Renombrar",
@@ -103,22 +103,22 @@ static SPANISH: Text = Text {
     delete_detail: "No se puede deshacer.",
     import_help: "Elige un archivo .txt de AutoEQ o Equalizer APO",
     install: "Instalar",
-    install_title: "eq-app necesita instalar su driver de audio",
+    install_title: "eqApp necesita instalar su driver de audio",
     install_detail: "Crea la salida virtual que permite ecualizar todo el Mac. macOS te pedirá tu \
                      contraseña y el audio se cortará un momento.",
     quit: "Salir",
     uninstall: "Desinstalar",
     uninstall_title: "¿Desinstalar el driver?",
-    uninstall_detail: "eq-app se cerrará. Después puedes borrar la app; tus presets se conservan. \
+    uninstall_detail: "eqApp se cerrará. Después puedes borrar la app; tus presets se conservan. \
                        Si la abres otra vez, volverá a pedirte instalarlo.",
     cut: "Cortar",
     copy: "Copiar",
     paste: "Pegar",
     select_all: "Seleccionar todo",
 
-    cannot_open: "No se pudo abrir eq-app",
+    cannot_open: "No se pudo abrir eqApp",
     driver_required: "Sin el driver no se puede ecualizar.",
-    driver_missing: "El driver de eq-app no está instalado o no responde.",
+    driver_missing: "El driver de eqApp no está instalado o no responde.",
     audio_access_denied: "Falta el permiso para leer el audio del Mac. Actívalo en Ajustes del Sistema → \
                           Privacidad y seguridad → Grabación de pantalla y audio del sistema, y \
                           vuelve a abrir la app.",
@@ -163,7 +163,7 @@ static ENGLISH: Text = Text {
     delete_menu: "Delete…",
     open_at_login: "Open at Login",
     uninstall_menu: "Uninstall Driver…",
-    quit_app: "Quit eq-app",
+    quit_app: "Quit eqApp",
 
     cancel: "Cancel",
     rename: "Rename",
@@ -173,23 +173,23 @@ static ENGLISH: Text = Text {
     delete_detail: "This can’t be undone.",
     import_help: "Choose a .txt file from AutoEQ or Equalizer APO",
     install: "Install",
-    install_title: "eq-app needs to install its audio driver",
+    install_title: "eqApp needs to install its audio driver",
     install_detail: "It creates the virtual output used to equalize your whole Mac. macOS will ask \
                      for your password and audio will stop for a moment.",
     quit: "Quit",
     uninstall: "Uninstall",
     uninstall_title: "Uninstall the driver?",
-    uninstall_detail: "eq-app will quit. You can then delete the app; your presets are kept. \
+    uninstall_detail: "eqApp will quit. You can then delete the app; your presets are kept. \
                        If you open it again, it will ask to install the driver.",
     cut: "Cut",
     copy: "Copy",
     paste: "Paste",
     select_all: "Select All",
 
-    cannot_open: "eq-app couldn’t be opened",
+    cannot_open: "eqApp couldn’t be opened",
     driver_required: "The equalizer can’t work without the driver.",
-    driver_missing: "The eq-app driver isn’t installed or isn’t responding.",
-    audio_access_denied: "eq-app isn’t allowed to read your Mac’s audio. Turn it on in System \
+    driver_missing: "The eqApp driver isn’t installed or isn’t responding.",
+    audio_access_denied: "eqApp isn’t allowed to read your Mac’s audio. Turn it on in System \
                           Settings → Privacy & Security → Screen & System Audio Recording, then \
                           open the app again.",
     canceled: "The operation was canceled.",

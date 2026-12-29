@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800">
+  <!-- Fondo claro: Finder escribe los nombres en negro -->
+  <defs>
+    <linearGradient id="base" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6f3ff"/><stop offset="1" stop-color="#ddd3fb"/>
+    </linearGradient>
+    <linearGradient id="curve" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7f7bf8"/><stop offset=".5" stop-color="#ab80fc"/><stop offset="1" stop-color="#7343fa"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="800" fill="url(#base)"/>
+  <path d="M0 690 C120 685 200 640 300 610 C400 575 470 520 600 520 C730 520 780 600 920 650 C1020 685 1100 690 1200 690 L1200 800 L0 800 Z" fill="#7343fa" fill-opacity=".08"/>
+  <path d="M0 690 C120 685 200 640 300 610 C400 575 470 520 600 520 C730 520 780 600 920 650 C1020 685 1100 690 1200 690" fill="none" stroke="url(#curve)" stroke-opacity=".35" stroke-width="8"/>
+  <path d="M530 340 L664 340 M626 302 L666 340 L626 378" fill="none" stroke="#6546c6" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

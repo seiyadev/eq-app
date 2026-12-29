@@ -9,10 +9,14 @@ use std::time::Duration;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
+    msg_send, sel,
+};
 use objc2_app_kit::*;
 use objc2_foundation::{
-    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
+    NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize,
+    NSString,
 };
 
 use crate::eq::{Band, BandKind, MAX_BANDS};
@@ -22,7 +26,7 @@ use crate::presets::{self, Library, Preset};
 use crate::router::Router;
 use crate::system;
 use crate::ui::curve::CurveEvent;
-use crate::ui::panel::{KINDS, Panel, Snapshot, format_frequency, format_gain, format_q, symbol};
+use crate::ui::panel::{KINDS, Panel, Snapshot, format_frequency, format_gain, format_q};
 
 const DEFAULT_RATE: f64 = 48000.0;
 
@@ -407,7 +411,7 @@ impl Controller {
         let status_item =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
         if let Some(button) = status_item.button(mtm) {
-            button.setImage(symbol("slider.vertical.3", "eq-app").as_deref());
+            button.setImage(menu_bar_icon().as_deref());
             unsafe {
                 button.setTarget(Some(&target));
                 button.setAction(Some(sel!(togglePanel:)));
@@ -621,6 +625,15 @@ pub fn run() {
     let controller = Controller::new(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     app.run();
+}
+
+/// Como plantilla, macOS le da el color que toca según la barra de menús.
+fn menu_bar_icon() -> Option<Retained<NSImage>> {
+    let svg = NSData::with_bytes(include_bytes!("../../assets/menubar.svg"));
+    let icon = NSImage::initWithData(NSImage::alloc(), &svg)?;
+    icon.setTemplate(true);
+    icon.setAccessibilityDescription(Some(&ns("eqApp")));
+    Some(icon)
 }
 
 /// Invisible, pero sin él no funcionan los atajos de edición en los campos.
